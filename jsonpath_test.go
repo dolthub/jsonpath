@@ -215,6 +215,10 @@ var token_cases = []struct {
 	{`$."col.with.dots"."sub.with.dots"`, []string{"$", "col.with.dots", "sub.with.dots"}},
 	{`$."unterminated`, []string{"$", `"unterminated`}},
 	{`$."col with spaces"."sub with spaces"`, []string{"$", "col with spaces", "sub with spaces"}},
+	{`$.""`, []string{"$", ""}},
+	{`$."".a`, []string{"$", "", "a"}},
+	{`$.a.""`, []string{"$", "a", ""}},
+	{`$.""[0]`, []string{"$", "", "[0]"}},
 }
 
 func Test_jsonpath_tokenize(t *testing.T) {

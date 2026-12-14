@@ -188,6 +188,10 @@ func tokenize(query string) ([]string, error) {
 		if quoteChar != 0 {
 			if x == quoteChar {
 				quoteChar = 0
+				if token == "" {
+					// An empty quoted member name, as in `$.""`, is a key of its own.
+					tokens = append(tokens, token)
+				}
 			} else {
 				token += string(x)
 			}
