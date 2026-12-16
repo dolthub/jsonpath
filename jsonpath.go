@@ -7,6 +7,7 @@
 package jsonpath
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/token"
@@ -51,14 +52,14 @@ func MustCompile(jpath string) *Compiled {
 }
 
 func Compile(jpath string) (*Compiled, error) {
-	tokens, err := tokenize(jpath)
+	tokens, err := tokenizeRaw(jpath)
 	if err != nil {
 		return nil, err
 	}
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("empty path")
 	}
-	if tokens[0] != "@" && tokens[0] != "$" {
+	if tokens[0].quoted || (tokens[0].value != "@" && tokens[0].value != "$") {
 		return nil, fmt.Errorf("$ or @ should in front of path")
 	}
 	tokens = tokens[1:]
@@ -66,8 +67,12 @@ func Compile(jpath string) (*Compiled, error) {
 		path:  jpath,
 		steps: make([]step, len(tokens)),
 	}
-	for i, token := range tokens {
-		op, key, args, err := parse_token(token)
+	for i, tok := range tokens {
+		if tok.quoted {
+			res.steps[i] = step{op: "key", key: tok.value}
+			continue
+		}
+		op, key, args, err := parse_token(tok.value)
 		if err != nil {
 			return nil, err
 		}
@@ -149,9 +154,11 @@ func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
 				return nil, fmt.Errorf("range args length should be 2")
 			}
 		case "filter":
-			obj, err = get_key(obj, s.key)
-			if err != nil {
-				return nil, err
+			if len(s.key) > 0 {
+				obj, err = get_key(obj, s.key)
+				if err != nil {
+					return nil, err
+				}
 			}
 			obj, err = get_filtered(obj, obj, s.args.(string))
 			if err != nil {
@@ -176,105 +183,124 @@ func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
 	return obj, nil
 }
 
+type rawToken struct {
+	value  string
+	quoted bool
+}
+
 func tokenize(query string) ([]string, error) {
-	tokens := []string{}
-	//	token_start := false
-	//	token_end := false
-	token := ""
-	quoteChar := rune(0)
+	raw, err := tokenizeRaw(query)
+	if err != nil {
+		return nil, err
+	}
+	tokens := make([]string, len(raw))
+	for i, tok := range raw {
+		tokens[i] = tok.value
+	}
+	return tokens, nil
+}
 
-	// fmt.Println("-------------------------------------------------- start")
-	for idx, x := range query {
-		if quoteChar != 0 {
-			if x == quoteChar {
-				quoteChar = 0
-				if token == "" {
-					// An empty quoted member name, as in `$.""`, is a key of its own.
-					tokens = append(tokens, token)
+func tokenizeRaw(query string) ([]rawToken, error) {
+	tokens := []rawToken{}
+	if len(query) == 0 {
+		return tokens, nil
+	}
+	if query[0] != '$' && query[0] != '@' {
+		return nil, fmt.Errorf("should start with '$'")
+	}
+	tokens = append(tokens, rawToken{value: query[:1]})
+
+	var tokenBuf []byte
+	inBracket := false
+
+	for i := 1; i < len(query); i++ {
+		c := query[i]
+
+		if inBracket {
+			tokenBuf = append(tokenBuf, c)
+			if c == ']' && !bytes.HasSuffix(tokenBuf, []byte("\\]")) {
+				tok := tokenBuf
+				if tok[0] == '.' {
+					tok = tok[1:]
 				}
-			} else {
-				token += string(x)
+				tokens = append(tokens, rawToken{value: string(tok)})
+				tokenBuf = tokenBuf[:0]
+				inBracket = false
 			}
-
-			continue
-		} else if x == '"' {
-			if token == "." {
-				token = ""
-			}
-
-			quoteChar = x
 			continue
 		}
 
-		token += string(x)
-		// //fmt.Printf("idx: %d, x: %s, token: %s, tokens: %v\n", idx, string(x), token, tokens)
-		if idx == 0 {
-			if token == "$" || token == "@" {
-				tokens = append(tokens, token[:])
-				token = ""
-				continue
-			} else {
-				return nil, fmt.Errorf("should start with '$'")
+		if c == '"' {
+			if len(tokenBuf) != 1 || tokenBuf[0] != '.' {
+				return nil, fmt.Errorf("unexpected '\"' in path")
 			}
-		}
-		if token == "." {
-			continue
-		} else if token == ".." {
-			if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, "*")
-			}
-			token = "."
-			continue
-		} else {
-			// fmt.Println("else: ", string(x), token)
-			if strings.Contains(token, "[") {
-				// fmt.Println(" contains [ ")
-				if x == ']' && !strings.HasSuffix(token, "\\]") {
-					if token[0] == '.' {
-						tokens = append(tokens, token[1:])
-					} else {
-						tokens = append(tokens, token[:])
+			start := i + 1
+			j := start
+			for j < len(query) && query[j] != '"' {
+				if query[j] == '\\' {
+					j++
+					if j >= len(query) {
+						return nil, fmt.Errorf("unterminated quoted member name")
 					}
-					token = ""
-					continue
 				}
-			} else {
-				// fmt.Println(" doesn't contains [ ")
-				if x == '.' {
-					if token[0] == '.' {
-						tokens = append(tokens, token[1:len(token)-1])
-					} else {
-						tokens = append(tokens, token[:len(token)-1])
-					}
-					token = "."
-					continue
-				}
+				j++
 			}
+			if j >= len(query) {
+				return nil, fmt.Errorf("unterminated quoted member name")
+			}
+			unescaped, err := UnescapeMemberName(query[start:j])
+			if err != nil {
+				return nil, err
+			}
+			if j+1 < len(query) && query[j+1] != '.' && query[j+1] != '[' {
+				return nil, fmt.Errorf("unexpected character %q after quoted member name", query[j+1])
+			}
+			tokens = append(tokens, rawToken{value: unescaped, quoted: true})
+			tokenBuf = tokenBuf[:0]
+			i = j
+			continue
+		}
+
+		tokenBuf = append(tokenBuf, c)
+		if len(tokenBuf) == 1 && tokenBuf[0] == '.' {
+			continue
+		} else if len(tokenBuf) == 2 && tokenBuf[0] == '.' && tokenBuf[1] == '.' {
+			last := tokens[len(tokens)-1]
+			if last.quoted || last.value != "*" {
+				tokens = append(tokens, rawToken{value: "*"})
+			}
+			tokenBuf = tokenBuf[:1]
+			continue
+		} else if c == '[' {
+			inBracket = true
+			continue
+		} else if c == '.' {
+			tok := tokenBuf[:len(tokenBuf)-1]
+			if len(tok) > 0 && tok[0] == '.' {
+				tok = tok[1:]
+			}
+			tokens = append(tokens, rawToken{value: string(tok)})
+			tokenBuf = tokenBuf[:1]
+			tokenBuf[0] = '.'
+			continue
 		}
 	}
 
-	if quoteChar != 0 {
-		token = string(quoteChar) + token
-	}
-
-	if len(token) > 0 {
-		if token[0] == '.' {
-			token = token[1:]
-			if token != "*" {
-				tokens = append(tokens, token[:])
-			} else if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, token[:])
-			}
+	if len(tokenBuf) > 0 {
+		tok := tokenBuf
+		if tok[0] == '.' {
+			tok = tok[1:]
+		}
+		tokStr := string(tok)
+		if tokStr != "*" {
+			tokens = append(tokens, rawToken{value: tokStr})
 		} else {
-			if token != "*" {
-				tokens = append(tokens, token[:])
-			} else if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, token[:])
+			last := tokens[len(tokens)-1]
+			if last.quoted || last.value != "*" {
+				tokens = append(tokens, rawToken{value: tokStr})
 			}
 		}
 	}
-	// fmt.Println("finished tokens: ", tokens)
-	// fmt.Println("================================================= done ")
 	return tokens, nil
 }
 
@@ -355,20 +381,33 @@ func parse_token(token string) (op string, key string, args interface{}, err err
 }
 
 func filter_get_from_explicit_path(obj interface{}, path string) (interface{}, error) {
-	steps, err := tokenize(path)
+	steps, err := tokenizeRaw(path)
 	//fmt.Println("f: steps: ", steps, err)
 	//fmt.Println(path, steps)
 	if err != nil {
 		return nil, err
 	}
-	if steps[0] != "@" && steps[0] != "$" {
+	if len(steps) == 0 {
+		return nil, fmt.Errorf("empty path")
+	}
+	if steps[0].quoted || (steps[0].value != "@" && steps[0].value != "$") {
 		return nil, fmt.Errorf("$ or @ should in front of path")
 	}
 	steps = steps[1:]
 	xobj := obj
 	//fmt.Println("f: xobj", xobj)
 	for _, s := range steps {
-		op, key, args, err := parse_token(s)
+		var op, key string
+		var args interface{}
+		if s.quoted {
+			op = "key"
+			key = s.value
+		} else {
+			op, key, args, err = parse_token(s.value)
+			if err != nil {
+				return nil, err
+			}
+		}
 		// "key", "idx"
 		switch op {
 		case "key":
@@ -380,9 +419,11 @@ func filter_get_from_explicit_path(obj interface{}, path string) (interface{}, e
 			if len(args.([]int)) != 1 {
 				return nil, fmt.Errorf("don't support multiple index in filter")
 			}
-			xobj, err = get_key(xobj, key)
-			if err != nil {
-				return nil, err
+			if len(key) > 0 {
+				xobj, err = get_key(xobj, key)
+				if err != nil {
+					return nil, err
+				}
 			}
 			xobj, err = get_idx(xobj, args.([]int)[0])
 			if err != nil {

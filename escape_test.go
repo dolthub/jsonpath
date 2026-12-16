@@ -218,3 +218,54 @@ func TestQuotedMemberEscapeErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestUnescapeMemberName(t *testing.T) {
+	valid := []struct {
+		raw      string
+		expected string
+	}{
+		{"plain", "plain"},
+		{"", ""},
+		{`a\"b`, `a"b`},
+		{`a\\b`, `a\b`},
+		{`a\/b`, `a/b`},
+		{`\b\f\n\r\t`, "\b\f\n\r\t"},
+		{`b\u000A`, "b\n"},
+		{`b\u000a`, "b\n"},
+		{`\u0061\u0022\u005C\u00e9`, "a\"\\é"},
+		{`\uD83D\uDE00`, "😀"},
+		{`café`, "café"},
+	}
+	for _, tt := range valid {
+		t.Run(tt.raw, func(t *testing.T) {
+			gotStr, err := UnescapeMemberName(tt.raw)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, gotStr)
+
+			gotBytes, err := UnescapeMemberNameBytes([]byte(tt.raw))
+			require.NoError(t, err)
+			assert.Equal(t, []byte(tt.expected), gotBytes)
+		})
+	}
+
+	invalid := []string{
+		`a\q`,
+		`a\`,
+		`\u12`,
+		`\uZZZZ`,
+		`\uD800`,
+		`\uD800\u0041`,
+		`\uDC00`,
+		"a\nb",
+		"a\x00b",
+		"a\\n\tb",
+	}
+	for _, raw := range invalid {
+		t.Run("invalid_"+raw, func(t *testing.T) {
+			_, err := UnescapeMemberName(raw)
+			assert.Error(t, err)
+			_, err = UnescapeMemberNameBytes([]byte(raw))
+			assert.Error(t, err)
+		})
+	}
+}
