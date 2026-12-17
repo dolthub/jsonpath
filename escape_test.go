@@ -148,9 +148,33 @@ func TestQuotedMemberEscapes(t *testing.T) {
 			expected: `7`,
 		},
 		{
+			name:     "quoted key containing non-numeric brackets",
+			doc:      `{"a[b]": 8}`,
+			path:     `$."a[b]"`,
+			expected: `8`,
+		},
+		{
+			name:     "quoted key containing unmatched open bracket",
+			doc:      `{"a[": 6}`,
+			path:     `$."a["`,
+			expected: `6`,
+		},
+		{
+			name:     "quoted key containing unicode-escaped brackets",
+			doc:      `{"a[0]": 7}`,
+			path:     `$."a\u005B0\u005D"`,
+			expected: `7`,
+		},
+		{
 			name:     "quoted asterisk key is literal not wildcard",
 			doc:      `{"*": 9, "other": 1}`,
 			path:     `$."*"`,
+			expected: `9`,
+		},
+		{
+			name:     "quoted unicode-escaped asterisk key is literal not wildcard",
+			doc:      `{"*": 9, "other": 1}`,
+			path:     `$."\u002A"`,
 			expected: `9`,
 		},
 		{
@@ -160,9 +184,21 @@ func TestQuotedMemberEscapes(t *testing.T) {
 			expected: `[1, 2]`,
 		},
 		{
+			name:     "quoted asterisk key followed by double-dot scan",
+			doc:      `{"*": {"x": {"a": 1}, "y": {"a": 2}}}`,
+			path:     `$."*"..a`,
+			expected: `[1, 2]`,
+		},
+		{
 			name:     "quoted dollar key is literal not root",
 			doc:      `{"$": 5}`,
 			path:     `$."$"`,
+			expected: `5`,
+		},
+		{
+			name:     "quoted unicode-escaped dollar key is literal not root",
+			doc:      `{"$": 5}`,
+			path:     `$."\u0024"`,
 			expected: `5`,
 		},
 		{
@@ -170,6 +206,18 @@ func TestQuotedMemberEscapes(t *testing.T) {
 			doc:      `{"items\n": [{"k\n": 5}, {"k\n": 15}]}`,
 			path:     `$."items\u000A"[?(@."k\n" > 10)]."k\u000a"`,
 			expected: `[15]`,
+		},
+		{
+			name:     "filter predicate with quoted asterisk, dollar, and bracket keys",
+			doc:      `{"items": [{"*": 5, "$": 1, "a[0]": "low"}, {"*": 15, "$": 2, "a[0]": "high"}]}`,
+			path:     `$.items[?(@."*" > 10)]."a[0]"`,
+			expected: `["high"]`,
+		},
+		{
+			name:     "filter predicate with quoted dollar key",
+			doc:      `{"items": [{"$": 1, "*": "low"}, {"$": 20, "*": "high"}]}`,
+			path:     `$.items[?(@."$" > 10)]."*"`,
+			expected: `["high"]`,
 		},
 	}
 
