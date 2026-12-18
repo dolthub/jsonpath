@@ -213,7 +213,6 @@ var token_cases = []struct {
 	{"$....author", []string{"$", "*", "author"}},
 	{`$."col"`, []string{"$", "col"}},
 	{`$."col.with.dots"."sub.with.dots"`, []string{"$", "col.with.dots", "sub.with.dots"}},
-	{`$."unterminated`, []string{"$", `"unterminated`}},
 	{`$."col with spaces"."sub with spaces"`, []string{"$", "col with spaces", "sub with spaces"}},
 	{`$.""`, []string{"$", ""}},
 	{`$."".a`, []string{"$", "", "a"}},
@@ -229,6 +228,10 @@ func Test_jsonpath_tokenize(t *testing.T) {
 			assert.Equal(t, tcase.expected, tokens)
 		})
 	}
+	t.Run("unterminated quote", func(t *testing.T) {
+		_, err := tokenize(`$."unterminated`)
+		assert.Error(t, err)
+	})
 }
 
 var parse_token_cases = []map[string]interface{}{
