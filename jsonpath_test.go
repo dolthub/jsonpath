@@ -1,4 +1,4 @@
-// Copyright 2015, 2021; oliver, DoltHub Authors
+// Copyright 2015, 2021, 2026; oliver, DoltHub Authors
 //
 // Use of this source code is governed by an MIT-style
 // license that can be found in the LICENSE file or at
@@ -8,14 +8,11 @@ package jsonpath
 
 import (
 	"encoding/json"
-	"fmt"
-	"go/token"
-	"go/types"
-	"reflect"
-	"regexp"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var json_data interface{}
@@ -60,1135 +57,666 @@ func init() {
     "expensive": 10
 }
 `
-	json.Unmarshal([]byte(data), &json_data)
+	if err := json.Unmarshal([]byte(data), &json_data); err != nil {
+		panic(err)
+	}
 }
 
 func Test_jsonpath_JsonPathLookup_1(t *testing.T) {
 	// empty string
-	res, err := JsonPathLookup(json_data, "")
-	if err == nil {
-		t.Errorf("expected error from empty jsonpath")
-	}
+	_, err := JsonPathLookup(json_data, "")
+	require.Error(t, err)
 
 	// key from root
-	res, _ = JsonPathLookup(json_data, "$.expensive")
-	if res_v, ok := res.(float64); ok != true || res_v != 10.0 {
-		t.Errorf("expensive should be 10")
-	}
+	res, err := JsonPathLookup(json_data, "$.expensive")
+	require.NoError(t, err)
+	assert.Equal(t, 10.0, res)
 
 	// single index
-	res, _ = JsonPathLookup(json_data, "$.store.book[0].price")
-	if res_v, ok := res.(float64); ok != true || res_v != 8.95 {
-		t.Errorf("$.store.book[0].price should be 8.95")
-	}
+	res, err = JsonPathLookup(json_data, "$.store.book[0].price")
+	require.NoError(t, err)
+	assert.Equal(t, 8.95, res)
 
 	// quoted - single index
-	res, _ = JsonPathLookup(json_data, `$."store"."book"[0]."price"`)
-	if res_v, ok := res.(float64); ok != true || res_v != 8.95 {
-		t.Errorf(`$."store"."book"[0]."price" should be 8.95`)
-	}
+	res, err = JsonPathLookup(json_data, `$."store"."book"[0]."price"`)
+	require.NoError(t, err)
+	assert.Equal(t, 8.95, res)
 
-	// nagtive single index
-	res, _ = JsonPathLookup(json_data, "$.store.book[-1].isbn")
-	if res_v, ok := res.(string); ok != true || res_v != "0-395-19395-8" {
-		t.Errorf("$.store.book[-1].isbn should be \"0-395-19395-8\"")
-	}
+	// last index
+	res, err = JsonPathLookup(json_data, "$.store.book[last].isbn")
+	require.NoError(t, err)
+	assert.Equal(t, "0-395-19395-8", res)
 
-	// multiple index
-	res, err = JsonPathLookup(json_data, "$.store.book[0,1].price")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true || res_v[0].(float64) != 8.95 || res_v[1].(float64) != 12.99 {
-		t.Errorf("exp: [8.95, 12.99], got: %v", res)
-	}
+	// last-1 index
+	res, err = JsonPathLookup(json_data, "$.store.book[last-1].isbn")
+	require.NoError(t, err)
+	assert.Equal(t, "0-553-21311-3", res)
 
-	// multiple index
-	res, err = JsonPathLookup(json_data, "$.store.book[0,1].title")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true {
-		if res_v[0].(string) != "Sayings of the Century" || res_v[1].(string) != "Sword of Honour" {
-			t.Errorf("title are wrong: %v", res)
-		}
-	}
+	// range [0 to 1]
+	res, err = JsonPathLookup(json_data, "$.store.book[0 to 1].price")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{8.95, 12.99}, res)
 
-	// full array
-	res, err = JsonPathLookup(json_data, "$.store.book[0:].price")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true || res_v[0].(float64) != 8.95 || res_v[1].(float64) != 12.99 || res_v[2].(float64) != 8.99 || res_v[3].(float64) != 22.99 {
-		t.Errorf("exp: [8.95, 12.99, 8.99, 22.99], got: %v", res)
-	}
+	res, err = JsonPathLookup(json_data, "$.store.book[0 to 1].title")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{"Sayings of the Century", "Sword of Honour"}, res)
 
-	// range
-	res, err = JsonPathLookup(json_data, "$.store.book[0:1].price")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true || res_v[0].(float64) != 8.95 || res_v[1].(float64) != 12.99 {
-		t.Errorf("exp: [8.95, 12.99], got: %v", res)
-	}
+	// full array via [0 to last]
+	res, err = JsonPathLookup(json_data, "$.store.book[0 to last].price")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{8.95, 12.99, 8.99, 22.99}, res)
 
-	// range
-	res, err = JsonPathLookup(json_data, "$.store.book[0:1].title")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true {
-		if res_v[0].(string) != "Sayings of the Century" || res_v[1].(string) != "Sword of Honour" {
-			t.Errorf("title are wrong: %v", res)
-		}
-	}
+	// full array via [*]
+	res, err = JsonPathLookup(json_data, "$.store.book[*].price")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{8.95, 12.99, 8.99, 22.99}, res)
 
 	// null input
 	res, err = JsonPathLookup(nil, "$.store")
-	if err == nil {
-		t.Errorf("expected error from nil json data")
-	}
+	assert.Nil(t, res)
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 
 	res, err = JsonPathLookup(nil, "$[*]")
-	if err == nil {
-		t.Errorf("expected error from nil json data")
-	}
+	assert.Nil(t, res)
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 
 	res, err = JsonPathLookup(nil, "$")
-	if err != nil {
-		t.Errorf("unexpected error for JsonPathLookup(nil, \"$\"): %s", err.Error())
-	}
-	if res != nil {
-		t.Errorf("exp: nil, got: %v", res)
-	}
-}
+	require.NoError(t, err)
+	assert.Nil(t, res)
 
-func Test_jsonpath_JsonPathLookup_filter(t *testing.T) {
-	res, err := JsonPathLookup(json_data, "$.store.book[?(@.isbn)].isbn")
-	t.Log(err, res)
+	// auto-wrapping JSON null as single-element array
+	res, err = JsonPathLookup(nil, "$[0]")
+	require.NoError(t, err)
+	assert.Nil(t, res)
 
-	if res_v, ok := res.([]interface{}); ok != true {
-		if res_v[0].(string) != "0-553-21311-3" || res_v[1].(string) != "0-395-19395-8" {
-			t.Errorf("error: %v", res)
-		}
-	}
+	res, err = JsonPathLookup(nil, "$[last]")
+	require.NoError(t, err)
+	assert.Nil(t, res)
 
-	res, err = JsonPathLookup(json_data, "$.store.book[?(@.price > 10)].title")
-	t.Log(err, res)
-	if res_v, ok := res.([]interface{}); ok != true {
-		if res_v[0].(string) != "Sword of Honour" || res_v[1].(string) != "The Lord of the Rings" {
-			t.Errorf("error: %v", res)
-		}
-	}
-
-	res, err = JsonPathLookup(json_data, "$.store.book[?(@.price > 10)]")
-	t.Log(err, res)
-
-	res, err = JsonPathLookup(json_data, "$.store.book[?(@.price > $.expensive)].price")
-	t.Log(err, res)
-	res, err = JsonPathLookup(json_data, "$.store.book[?(@.price < $.expensive)].price")
-	t.Log(err, res)
+	res, err = JsonPathLookup(nil, "$[1]")
+	assert.Nil(t, res)
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 }
 
 func Test_jsonpath_authors_of_all_books(t *testing.T) {
-	query := "store.book[*].author"
-	expected := []string{
+	res, err := JsonPathLookup(json_data, "$.store.book[*].author")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{
 		"Nigel Rees",
 		"Evelyn Waugh",
 		"Herman Melville",
 		"J. R. R. Tolkien",
+	}, res)
+
+	// Missing leading '$' is an error in MySQL.
+	_, err = JsonPathLookup(json_data, "store.book[*].author")
+	require.Error(t, err)
+	assert.False(t, ErrKeyError.Is(err))
+}
+
+func TestCompiledAPI(t *testing.T) {
+	c := MustCompile("$.expensive")
+	assert.Equal(t, "Compiled lookup: $.expensive", c.String())
+	val, err := c.Lookup(json_data)
+	require.NoError(t, err)
+	assert.Equal(t, 10.0, val)
+
+	assert.Panics(t, func() {
+		MustCompile("invalid")
+	})
+}
+
+func TestCompileInvalidPaths(t *testing.T) {
+	invalidPaths := []struct {
+		name string
+		path string
+	}{
+		{"empty", ""},
+		{"whitespace only", "   \t\n  "},
+		{"missing dollar", "store.book"},
+		{"at scope not supported in MySQL", "@.price"},
+		{"trailing dot", "$."},
+		{"trailing dot after member", "$.a."},
+		{"double dot IETF recursive descent", "$..author"},
+		{"dot before bracket", "$[0].[0]"},
+		{"dot before bracket after root", "$.[0]"},
+		{"unclosed bracket", "$["},
+		{"unclosed bracket with index", "$[0"},
+		{"unclosed bracket with wildcard", "$[*"},
+		{"unclosed bracket with range", "$[0 to 1"},
+		{"empty bracket", "$[]"},
+		{"negative index", "$[-1]"},
+		{"plus index", "$[+0]"},
+		{"comma multiple indices", "$[0,1]"},
+		{"colon slice", "$[0:2]"},
+		{"colon open start", "$[:2]"},
+		{"colon open end", "$[1:]"},
+		{"colon both open", "$[:]"},
+		{"filter expression", "$[?(@.price < 10)]"},
+		{"script expression", "$[(@.length-1)]"},
+		{"quoted member in brackets single", "$['a']"},
+		{"quoted member in brackets double", `$["a"]`},
+		{"unquoted key starting with digit", "$.0"},
+		{"unquoted key with digit prefix", "$.1abc"},
+		{"unquoted key with space", "$.a b"},
+		{"unquoted key with hyphen", "$.a-b"},
+		{"unquoted key with single quote", "$.a'b"},
+		{"unquoted key with punctuation", "$.a@b"},
+		{"unterminated quote", `$."unterminated`},
+		{"invalid escape in quoted key", `$."a\'b"`},
+		{"invalid hex escape in quoted key", `$."\x41"`},
+		{"incomplete unicode escape", `$."\u12"`},
+		{"non-hex unicode escape", `$."\u123g"`},
+		{"lone high surrogate", `$."\uD83D"`},
+		{"lone low surrogate", `$."\uDE00"`},
+		{"high surrogate followed by non-low", `$."\uD83D\u0041"`},
+		{"unescaped control char in quoted key", "$.\"a\nb\""},
+		{"unescaped tab in quoted key", "$.\"a\tb\""},
+		{"single asterisk leg", "$*.a"},
+		{"trailing ellipsis", "$**"},
+		{"trailing ellipsis after leg", "$.a**"},
+		{"triple asterisk", "$***.a"},
+		{"quadruple asterisk", "$****.a"},
+		{"dot double asterisk", "$.**.a"},
+		{"dot triple asterisk", "$.***.a"},
+		{"space inside ellipsis", "$* *.a"},
+		{"uppercase LAST", "$[LAST]"},
+		{"uppercase TO", "$[0 TO 1]"},
+		{"last with plus", "$[last+1]"},
+		{"last with trailing minus", "$[last-]"},
+		{"last with negative offset", "$[last--1]"},
+		{"last prefix identifier", "$[last1]"},
+		{"missing space before to", "$[0to 1]"},
+		{"missing space after to", "$[0 to1]"},
+		{"inverted static range from start", "$[3 to 2]"},
+		{"inverted static range from end", "$[last to last-1]"},
+		{"inverted static range from end 2", "$[last-1 to last-2]"},
+		{"index overflow uint32", "$[4294967296]"},
+		{"index huge overflow", "$[99999999999999999999]"},
+		{"last offset overflow uint32", "$[last-4294967296]"},
+		{"extra trailing token", "$.a b"},
+		{"extra closing bracket", "$.a]"},
+		{"invalid UTF-8 in unquoted key", "$.\xff"},
+		{"invalid UTF-8 in quoted key", "$.\"\xff\""},
+		{"wildcard with trailing text in brackets", "$[*a]"},
 	}
-	res, _ := JsonPathLookup(json_data, query)
-	t.Log(res, expected)
-}
 
-var token_cases = []struct {
-	query    string
-	expected []string
-}{
-	{"$..author", []string{"$", "*", "author"}},
-	{"$.store.*", []string{"$", "store", "*"}},
-	{"$.store..price", []string{"$", "store", "*", "price"}},
-	{"$.store.book[*].author", []string{"$", "store", "book[*]", "author"}},
-	{"$..book[2]", []string{"$", "*", "book[2]"}},
-	{"$..book[(@.length-1)]", []string{"$", "*", "book[(@.length-1)]"}},
-	{"$..book[0,1]", []string{"$", "*", "book[0,1]"}},
-	{"$..book[:2]", []string{"$", "*", "book[:2]"}},
-	{"$..book[?(@.isbn)]", []string{"$", "*", "book[?(@.isbn)]"}},
-	{"$.store.book[?(@.price < 10)]", []string{"$", "store", "book[?(@.price < 10)]"}},
-	{"$..book[?(@.price <= $.expensive)]", []string{"$", "*", "book[?(@.price <= $.expensive)]"}},
-	{"$..book[?(@.author =~ /.*REES/i)]", []string{"$", "*", "book[?(@.author =~ /.*REES/i)]"}},
-	{"$..book[?(@.author =~ /.*REES\\]/i)]", []string{"$", "*", "book[?(@.author =~ /.*REES\\]/i)]"}},
-	{"$..*", []string{"$", "*"}},
-	{"$....author", []string{"$", "*", "author"}},
-	{`$."col"`, []string{"$", "col"}},
-	{`$."col.with.dots"."sub.with.dots"`, []string{"$", "col.with.dots", "sub.with.dots"}},
-	{`$."unterminated`, []string{"$", `"unterminated`}},
-	{`$."col with spaces"."sub with spaces"`, []string{"$", "col with spaces", "sub with spaces"}},
-	{`$.""`, []string{"$", ""}},
-	{`$."".a`, []string{"$", "", "a"}},
-	{`$.a.""`, []string{"$", "a", ""}},
-	{`$.""[0]`, []string{"$", "", "[0]"}},
-}
-
-func Test_jsonpath_tokenize(t *testing.T) {
-	for _, tcase := range token_cases {
-		t.Run(tcase.query, func(t *testing.T) {
-			tokens, err := tokenize(tcase.query)
-			assert.NoError(t, err)
-			assert.Equal(t, tcase.expected, tokens)
+	for _, tc := range invalidPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Compile(tc.path)
+			assert.Nil(t, c)
+			require.Error(t, err, "expected syntax error for path %q", tc.path)
+			assert.False(t, ErrKeyError.Is(err), "syntax error must not be ErrKeyError for path %q", tc.path)
 		})
 	}
 }
 
-var parse_token_cases = []map[string]interface{}{
-	map[string]interface{}{
-		"token": "$",
-		"op":    "root",
-		"key":   "$",
-		"args":  nil,
-	},
-	map[string]interface{}{
-		"token": "store",
-		"op":    "key",
-		"key":   "store",
-		"args":  nil,
-	},
+func TestCompileErrorMessages(t *testing.T) {
+	_, err := Compile("FOO")
+	require.EqualError(t, err, "Invalid JSON path expression. Path must start with '$', but received: 'FOO'")
 
-	// idx --------------------------------------
-	map[string]interface{}{
-		"token": "book[2]",
-		"op":    "idx",
-		"key":   "book",
-		"args":  []int{2},
-	},
-	map[string]interface{}{
-		"token": "book[-1]",
-		"op":    "idx",
-		"key":   "book",
-		"args":  []int{-1},
-	},
-	map[string]interface{}{
-		"token": "book[0,1]",
-		"op":    "idx",
-		"key":   "book",
-		"args":  []int{0, 1},
-	},
-	map[string]interface{}{
-		"token": "[0]",
-		"op":    "idx",
-		"key":   "",
-		"args":  []int{0},
-	},
+	_, err = Compile("$[")
+	require.EqualError(t, err, "Invalid JSON path expression. Missing ']'")
 
-	// range ------------------------------------
-	map[string]interface{}{
-		"token": "book[1:-1]",
-		"op":    "range",
-		"key":   "book",
-		"args":  [2]interface{}{1, -1},
-	},
-	map[string]interface{}{
-		"token": "book[*]",
-		"op":    "wildcard",
-		"key":   "book",
-		"args":  [2]interface{}{nil, nil},
-	},
-	map[string]interface{}{
-		"token": "book[:2]",
-		"op":    "range",
-		"key":   "book",
-		"args":  [2]interface{}{nil, 2},
-	},
-	map[string]interface{}{
-		"token": "book[-2:]",
-		"op":    "range",
-		"key":   "book",
-		"args":  [2]interface{}{-2, nil},
-	},
-
-	// filter --------------------------------
-	map[string]interface{}{
-		"token": "book[?( @.isbn      )]",
-		"op":    "filter",
-		"key":   "book",
-		"args":  "@.isbn",
-	},
-	map[string]interface{}{
-		"token": "book[?(@.price < 10)]",
-		"op":    "filter",
-		"key":   "book",
-		"args":  "@.price < 10",
-	},
-	map[string]interface{}{
-		"token": "book[?(@.price <= $.expensive)]",
-		"op":    "filter",
-		"key":   "book",
-		"args":  "@.price <= $.expensive",
-	},
-	map[string]interface{}{
-		"token": "book[?(@.author =~ /.*REES/i)]",
-		"op":    "filter",
-		"key":   "book",
-		"args":  "@.author =~ /.*REES/i",
-	},
-	map[string]interface{}{
-		"token": "*",
-		"op":    "scan",
-		"key":   "*",
-		"args":  nil,
-	},
+	_, err = Compile("$[*].email[")
+	require.EqualError(t, err, "Invalid JSON path expression. Missing ']'")
 }
 
-func Test_jsonpath_parse_token(t *testing.T) {
-	for idx, tcase := range parse_token_cases {
-		t.Logf("[%d] - tcase: %v", idx, tcase)
-		token := tcase["token"].(string)
-		exp_op := tcase["op"].(string)
-		exp_key := tcase["key"].(string)
-		exp_args := tcase["args"]
+func TestMySQLQuotedAndUnquotedKeys(t *testing.T) {
+	docJSON := `{
+		"simple": 1,
+		"_under": 2,
+		"$dollar": 3,
+		"a1_b2$3": 4,
+		"café": 5,
+		"日本語": 6,
+		"key.with.dots": 7,
+		"key with spaces": 8,
+		"key\"with\"dquotes": 9,
+		"key'with'squotes": 10,
+		"key\\with\\backslashes": 11,
+		"key/slash": 12,
+		"line\nbreak": 13,
+		"tab\there": 14,
+		"0": 15,
+		"*": 16,
+		"**": 17,
+		"emoji😀": 18,
+		"": 19
+	}`
+	var doc interface{}
+	require.NoError(t, json.Unmarshal([]byte(docJSON), &doc))
 
-		op, key, args, err := parse_token(token)
-		t.Logf("[%d] - expected: op: %v, key: %v, args: %v\n", idx, exp_op, exp_key, exp_args)
-		t.Logf("[%d] - got: err: %v, op: %v, key: %v, args: %v\n", idx, err, op, key, args)
-		if op != exp_op {
-			t.Errorf("ERROR: op(%v) != exp_op(%v)", op, exp_op)
-			return
-		}
-		if key != exp_key {
-			t.Errorf("ERROR: key(%v) != exp_key(%v)", key, exp_key)
-			return
+	tests := []struct {
+		path string
+		want interface{}
+	}{
+		{"$.simple", 1.0},
+		{"$._under", 2.0},
+		{"$.$dollar", 3.0},
+		{"$.a1_b2$3", 4.0},
+		{"$.café", 5.0},
+		{"$.日本語", 6.0},
+		{`$."key.with.dots"`, 7.0},
+		{`$."key with spaces"`, 8.0},
+		{`$."key\"with\"dquotes"`, 9.0},
+		{`$."key'with'squotes"`, 10.0},
+		{`$."key\\with\\backslashes"`, 11.0},
+		{`$."key\/slash"`, 12.0},
+		{`$."key/slash"`, 12.0},
+		{`$."line\nbreak"`, 13.0},
+		{`$."tab\there"`, 14.0},
+		{`$."0"`, 15.0},
+		{`$."*"`, 16.0},
+		{`$."**"`, 17.0},
+		{`$."emoji\uD83D\uDE00"`, 18.0},
+		{`$."\u0073imple"`, 1.0},
+		{`$.""`, 19.0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := JsonPathLookup(doc, tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMySQLWhitespaceHandling(t *testing.T) {
+	var doc interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{"a": [10, 20, 30], "b": {"c": 42}}`), &doc))
+
+	tests := []struct {
+		path string
+		want interface{}
+	}{
+		{" $ ", doc},
+		{"  $.b.c  ", 42.0},
+		{"$ . b . c", 42.0},
+		{"$ . \"b\" . \"c\"", 42.0},
+		{"$ .a [ 1 ] ", 20.0},
+		{"$.a[ last ]", 30.0},
+		{"$.a[ last - 1 ]", 20.0},
+		{"$.a[ 0  to  1 ]", []interface{}{10.0, 20.0}},
+		{"$.a[ last - 1  to  last ]", []interface{}{20.0, 30.0}},
+		{"$.a[ * ]", []interface{}{10.0, 20.0, 30.0}},
+		{"$ . * ", []interface{}{[]interface{}{10.0, 20.0, 30.0}, map[string]interface{}{"c": 42.0}}},
+		{"$ ** .c", []interface{}{42.0}},
+		{"$.* **.c", []interface{}{42.0}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := JsonPathLookup(doc, tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMySQLMemberWildcard(t *testing.T) {
+	var doc interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{"bb": 1, "aa": 2, "c": 3}`), &doc))
+
+	// Keys sorted by length ascending, then lexicographically: "c", "aa", "bb".
+	got, err := JsonPathLookup(doc, "$.*")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{3.0, 2.0, 1.0}, got)
+
+	// A multi-value path returns an array even if there's only one match.
+	got, err = JsonPathLookup(map[string]interface{}{"only": 1.0}, "$.*")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{1.0}, got)
+
+	// Empty object returns ErrKeyError.
+	got, err = JsonPathLookup(map[string]interface{}{}, "$.*")
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err))
+
+	// Non-object (array, scalar, null) returns ErrKeyError.
+	for _, nonObj := range []interface{}{
+		[]interface{}{map[string]interface{}{"a": 1.0}},
+		[]interface{}{1.0, 2.0},
+		1.0,
+		"hello",
+		true,
+		nil,
+	} {
+		got, err = JsonPathLookup(nonObj, "$.*")
+		assert.Nil(t, got)
+		assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for %T", nonObj)
+	}
+}
+
+func TestMySQLMemberAccessOnNonObject(t *testing.T) {
+	// MySQL does NOT unwrap arrays for member access.
+	var arrOfObjs interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[{"a": 1}, {"a": 2}]`), &arrOfObjs))
+
+	got, err := JsonPathLookup(arrOfObjs, "$.a")
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err))
+
+	for _, nonObj := range []interface{}{1.0, "str", true, nil, []interface{}{}} {
+		got, err = JsonPathLookup(nonObj, "$.a")
+		assert.Nil(t, got)
+		assert.True(t, ErrKeyError.Is(err))
+	}
+}
+
+func TestMySQLArrayAutoWrapping(t *testing.T) {
+	nonArrays := []interface{}{
+		1.0,
+		"hello",
+		true,
+		nil,
+		map[string]interface{}{"a": 5.0},
+	}
+
+	for _, v := range nonArrays {
+		// Single-index accessors that match element 0 return v directly.
+		for _, path := range []string{"$[0]", "$[last]", "$[last-0]", "$[0][0]", "$[last][0]"} {
+			got, err := JsonPathLookup(v, path)
+			require.NoError(t, err, "val=%v path=%s", v, path)
+			assert.Equal(t, v, got, "val=%v path=%s", v, path)
 		}
 
-		if op == "idx" {
-			if args_v, ok := args.([]int); ok == true {
-				for i, v := range args_v {
-					if v != exp_args.([]int)[i] {
-						t.Errorf("ERROR: different args: [%d], (got)%v != (exp)%v", i, v, exp_args.([]int)[i])
-						return
-					}
-				}
-			} else {
-				t.Errorf("ERROR: idx op should expect args:[]int{} in return, (got)%v", reflect.TypeOf(args))
+		// Single-index accessors outside [0] return ErrKeyError.
+		for _, path := range []string{"$[1]", "$[last-1]", "$[0][1]", "$[4294967295]"} {
+			got, err := JsonPathLookup(v, path)
+			assert.Nil(t, got, "val=%v path=%s", v, path)
+			assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for val=%v path=%s, got %v", v, path, err)
+		}
+
+		// Ranges covering index 0 match v, wrapped in []interface{}.
+		for _, path := range []string{"$[0 to 0]", "$[0 to 5]", "$[0 to last]", "$[last to last]", "$[last-3 to last]", "$[last-3 to 2]"} {
+			got, err := JsonPathLookup(v, path)
+			require.NoError(t, err, "val=%v path=%s", v, path)
+			assert.Equal(t, []interface{}{v}, got, "val=%v path=%s", v, path)
+		}
+
+		// Ranges not covering index 0 return ErrKeyError.
+		for _, path := range []string{"$[1 to 2]", "$[1 to last]", "$[0 to last-1]", "$[last-2 to last-1]"} {
+			got, err := JsonPathLookup(v, path)
+			assert.Nil(t, got, "val=%v path=%s", v, path)
+			assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for val=%v path=%s, got %v", v, path, err)
+		}
+
+		// Array wildcard [*] does NOT auto-wrap non-arrays in MySQL.
+		got, err := JsonPathLookup(v, "$[*]")
+		assert.Nil(t, got, "val=%v", v)
+		assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for $[*] on %T", v)
+	}
+}
+
+func TestMySQLArrayRanges(t *testing.T) {
+	var arr interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[1, 2, 3, 4, 5]`), &arr))
+
+	tests := []struct {
+		path    string
+		want    interface{}
+		noMatch bool
+	}{
+		{"$[*]", []interface{}{1.0, 2.0, 3.0, 4.0, 5.0}, false},
+		{"$[1 to 3]", []interface{}{2.0, 3.0, 4.0}, false},
+		{"$[3 to 10000]", []interface{}{4.0, 5.0}, false},
+		{"$[2 to 2]", []interface{}{3.0}, false},
+		{"$[last]", 5.0, false},
+		{"$[last-0]", 5.0, false},
+		{"$[last-4]", 1.0, false},
+		{"$[last-5]", nil, true},
+		{"$[last-2 to last-1]", []interface{}{3.0, 4.0}, false},
+		{"$[last-2 to last]", []interface{}{3.0, 4.0, 5.0}, false},
+		{"$[last-100 to last]", []interface{}{1.0, 2.0, 3.0, 4.0, 5.0}, false},
+		{"$[last-100 to last-5]", nil, true},
+		{"$[last-3 to 2]", []interface{}{2.0, 3.0}, false},
+		{"$[last-1 to 1]", nil, true},
+		{"$[4 to last-2]", nil, true},
+		{"$[10 to 20]", nil, true},
+		{"$[0 to 4294967295]", []interface{}{1.0, 2.0, 3.0, 4.0, 5.0}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := JsonPathLookup(arr, tc.path)
+			if tc.noMatch {
+				assert.Nil(t, got)
+				assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 				return
 			}
-		}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 
-		if op == "range" || op == "wildcard" {
-			if args_v, ok := args.([2]interface{}); ok == true {
-				t.Logf("%v", args_v)
-				exp_from := exp_args.([2]interface{})[0]
-				exp_to := exp_args.([2]interface{})[1]
-				if args_v[0] != exp_from {
-					t.Errorf("(from)%v != (exp_from)%v", args_v[0], exp_from)
-					return
-				}
-				if args_v[1] != exp_to {
-					t.Errorf("(to)%v != (exp_to)%v", args_v[1], exp_to)
-					return
-				}
-			} else {
-				t.Errorf("ERROR: range op should expect args:[2]interface{}, (got)%v", reflect.TypeOf(args))
+	// Range followed by member lookup (WL#9831 example).
+	var objs interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[{"x":1},{"y":2},{"y":3},{"z":4}]`), &objs))
+	got, err := JsonPathLookup(objs, "$[1 to 10].y")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{2.0, 3.0}, got)
+
+	// Empty array with ranges returns ErrKeyError.
+	for _, path := range []string{"$[0 to 0]", "$[0 to 1]", "$[0 to last]", "$[last to last]", "$[last]"} {
+		got, err := JsonPathLookup([]interface{}{}, path)
+		assert.Nil(t, got)
+		assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for %s on []", path)
+	}
+}
+
+func TestMySQLMultiDimensionalArrayRanges(t *testing.T) {
+	var arr interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[[[1, 2], [3, 4]], [[5, 6], [7, 8]]]`), &arr))
+
+	tests := []struct {
+		path    string
+		want    interface{}
+		noMatch bool
+	}{
+		{"$[*]", []interface{}{[]interface{}{[]interface{}{1.0, 2.0}, []interface{}{3.0, 4.0}}, []interface{}{[]interface{}{5.0, 6.0}, []interface{}{7.0, 8.0}}}, false},
+		{"$[*][*]", []interface{}{[]interface{}{1.0, 2.0}, []interface{}{3.0, 4.0}, []interface{}{5.0, 6.0}, []interface{}{7.0, 8.0}}, false},
+		{"$[*][*][*]", []interface{}{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, false},
+		{"$[0 to 1][0 to 1][0 to 1]", []interface{}{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, false},
+		{"$[0 to 1][0][0 to 1]", []interface{}{1.0, 2.0, 5.0, 6.0}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := JsonPathLookup(arr, tc.path)
+			if tc.noMatch {
+				assert.Nil(t, got)
+				assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 				return
 			}
-		}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 
-		if op == "filter" {
-			if args_v, ok := args.(string); ok == true {
-				t.Logf("%v", args_v)
-				if exp_args.(string) != args_v {
-					t.Errorf("len(args) not expected: (got)%v != (exp)%v", len(args_v), len(exp_args.([]string)))
-					return
-				}
+	// Range followed by member lookup (WL#9831 example).
+	var objs interface{}
+	require.NoError(t, json.Unmarshal([]byte(`[{"x":1},{"y":2},{"y":3},{"z":4}]`), &objs))
+	got, err := JsonPathLookup(objs, "$[1 to 10].y")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{2.0, 3.0}, got)
 
-			} else {
-				t.Errorf("ERROR: filter op should expect args:[]string{}, (got)%v", reflect.TypeOf(args))
-			}
-		}
+	// Empty array with ranges returns ErrKeyError.
+	for _, path := range []string{"$[0 to 0]", "$[0 to 1]", "$[0 to last]", "$[last to last]", "$[last]"} {
+		got, err := JsonPathLookup([]interface{}{}, path)
+		assert.Nil(t, got)
+		assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for %s on []", path)
 	}
 }
 
-func Test_jsonpath_get_key(t *testing.T) {
-	obj := map[string]interface{}{
-		"key": 1,
-	}
-	res, err := get_key(obj, "key")
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get key: %v", err)
-		return
-	}
-	if res.(int) != 1 {
-		t.Errorf("key value is not 1: %v", res)
-		return
-	}
-
-	res, err = get_key(obj, "hah")
-	t.Logf("err: %v, res: %v", err, res)
-	if err == nil {
-		t.Errorf("key error not raised")
-		return
-	}
-	if res != nil {
-		t.Errorf("key error should return nil res: %v", res)
-		return
-	}
-
-	obj2 := 1
-	res, err = get_key(obj2, "key")
-	t.Logf("err: %v, res: %v", err, res)
-	if err == nil {
-
-		t.Errorf("object is not map error not raised")
-		return
-	}
-	obj3 := map[string]string{"key": "hah"}
-	res, err = get_key(obj3, "key")
-	if res_v, ok := res.(string); ok != true || res_v != "hah" {
-		t.Logf("err: %v, res: %v", err, res)
-		t.Errorf("map[string]string support failed")
-	}
-
-	obj4 := []map[string]interface{}{
-		map[string]interface{}{
-			"a": 1,
+func TestMySQLEllipsis(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		path string
+		want string // empty means ErrKeyError
+	}{
+		{
+			name: "basic descendant member",
+			doc:  `{"a": {"b": 1}, "c": {"b": 2}}`,
+			path: "$**.b",
+			want: `[1, 2]`,
 		},
-		map[string]interface{}{
-			"a": 2,
+		{
+			name: "zero intermediate legs and nested matches",
+			doc:  `{"a": {"a": 1}}`,
+			path: "$**.a",
+			want: `[{"a": 1}, 1]`,
+		},
+		{
+			name: "descend through arrays and objects",
+			doc:  `["abc", [{"k": "10"}, "def"], {"x": "abc"}, {"y": "bcd"}]`,
+			path: "$**.k",
+			want: `["10"]`,
+		},
+		{
+			name: "all prices in bookstore",
+			doc:  `{"store": {"book": [{"price": 8.95}, {"price": 12.99}], "bicycle": {"price": 19.95}}}`,
+			path: "$.store**.price",
+			want: `[8.95, 12.99, 19.95]`,
+		},
+		{
+			name: "ellipsis with array index deduplicates auto-wrapped elements",
+			doc:  `[1, 2]`,
+			path: "$**[0]",
+			want: `[1, 2]`,
+		},
+		{
+			name: "ellipsis with array index on scalar",
+			doc:  `5`,
+			path: "$**[0]",
+			want: `[5]`,
+		},
+		{
+			name: "ellipsis with array index on null",
+			doc:  `null`,
+			path: "$**[0]",
+			want: `[null]`,
+		},
+		{
+			name: "multiple ellipses deduplicate same target node",
+			doc:  `{"a": {"b": {"a": {"b": 1}}}}`,
+			path: "$**.a**.b",
+			want: `[{"a": {"b": 1}}, 1]`,
+		},
+		{
+			name: "duplicate values at distinct locations are preserved",
+			doc:  `{"a": 1, "b": {"a": 1}}`,
+			path: "$**.a",
+			want: `[1, 1]`,
+		},
+		{
+			name: "ellipsis followed by member wildcard",
+			doc:  `{"a": {"b": 1}}`,
+			path: "$**.*",
+			want: `[{"b": 1}, 1]`,
+		},
+		{
+			name: "ellipsis followed by array wildcard",
+			doc:  `{"a": [1, [2, 3]]}`,
+			path: "$**[*]",
+			want: `[1, [2, 3], 2, 3]`,
+		},
+		{
+			name: "ellipsis no match",
+			doc:  `{"a": {"b": 1}}`,
+			path: "$**.missing",
+			want: "",
+		},
+		{
+			name: "ellipsis after prefix",
+			doc:  `{"a": {"x": 1}, "b": {"c": {"x": 2}}}`,
+			path: "$.b**.x",
+			want: `[2]`,
+		},
+		{
+			name: "adjacent ellipses separated by space",
+			doc:  `{"a": {"b": 1}}`,
+			path: "$** **.b",
+			want: `[1]`,
 		},
 	}
-	res, err = get_key(obj4, "a")
-	t.Logf("err: %v, res: %v", err, res)
-}
 
-func Test_jsonpath_get_idx(t *testing.T) {
-	obj := []interface{}{1, 2, 3, 4}
-	res, err := get_idx(obj, 0)
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get_idx(obj,0): %v", err)
-		return
-	}
-	if v, ok := res.(int); ok != true || v != 1 {
-		t.Errorf("failed to get int 1")
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc interface{}
+			require.NoError(t, json.Unmarshal([]byte(tc.doc), &doc))
 
-	res, err = get_idx(obj, 2)
-	t.Logf("err: %v, res: %v", err, res)
-	if v, ok := res.(int); ok != true || v != 3 {
-		t.Errorf("failed to get int 3")
-	}
-	res, err = get_idx(obj, 4)
-	t.Logf("err: %v, res: %v", err, res)
-	if err == nil {
-		t.Errorf("index out of range  error not raised")
-		return
-	}
-
-	res, err = get_idx(obj, -1)
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get_idx(obj, -1): %v", err)
-		return
-	}
-	if v, ok := res.(int); ok != true || v != 4 {
-		t.Errorf("failed to get int 4")
-	}
-
-	res, err = get_idx(obj, -4)
-	t.Logf("err: %v, res: %v", err, res)
-	if v, ok := res.(int); ok != true || v != 1 {
-		t.Errorf("failed to get int 1")
-	}
-
-	res, err = get_idx(obj, -5)
-	t.Logf("err: %v, res: %v", err, res)
-	if err == nil {
-		t.Errorf("index out of range  error not raised")
-		return
-	}
-
-	obj1 := 1
-	res, err = get_idx(obj1, 1)
-	if err == nil {
-		t.Errorf("object is not Slice error not raised")
-		return
-	}
-
-	obj2 := []int{1, 2, 3, 4}
-	res, err = get_idx(obj2, 0)
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get_idx(obj2,0): %v", err)
-		return
-	}
-	if v, ok := res.(int); ok != true || v != 1 {
-		t.Errorf("failed to get int 1")
-	}
-}
-
-func Test_jsonpath_get_range(t *testing.T) {
-	obj := []int{1, 2, 3, 4, 5}
-
-	res, err := get_range(obj, 0, 2)
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get_range: %v", err)
-	}
-	if res.([]int)[0] != 1 || res.([]int)[1] != 2 {
-		t.Errorf("failed get_range: %v, expect: [1,2]", res)
-	}
-
-	obj1 := []interface{}{1, 2, 3, 4, 5}
-	res, err = get_range(obj1, 3, -1)
-	t.Logf("err: %v, res: %v", err, res)
-	if err != nil {
-		t.Errorf("failed to get_range: %v", err)
-	}
-	t.Logf("%v", res.([]interface{}))
-	if res.([]interface{})[0] != 4 || res.([]interface{})[1] != 5 {
-		t.Errorf("failed get_range: %v, expect: [4,5]", res)
-	}
-
-	res, err = get_range(obj1, nil, 2)
-	t.Logf("err: %v, res:%v", err, res)
-	if res.([]interface{})[0] != 1 || res.([]interface{})[1] != 2 {
-		t.Errorf("from support nil failed: %v", res)
-	}
-
-	res, err = get_range(obj1, nil, nil)
-	t.Logf("err: %v, res:%v", err, res)
-	if len(res.([]interface{})) != 5 {
-		t.Errorf("from, to both nil failed")
-	}
-
-	res, err = get_range(obj1, -2, nil)
-	t.Logf("err: %v, res:%v", err, res)
-	if res.([]interface{})[0] != 4 || res.([]interface{})[1] != 5 {
-		t.Errorf("from support nil failed: %v", res)
-	}
-
-	obj2 := 2
-	res, err = get_range(obj2, 0, 1)
-	t.Logf("err: %v, res: %v", err, res)
-	if err == nil {
-		t.Errorf("object is Slice error not raised")
-	}
-}
-
-func Test_jsonpath_get_scan(t *testing.T) {
-	obj := map[string]interface{}{
-		"key": 1,
-	}
-	res, err := get_scan(obj)
-	if err != nil {
-		t.Errorf("failed to scan: %v", err)
-		return
-	}
-	if res.([]interface{})[0] != 1 {
-		t.Errorf("scanned value is not 1: %v", res)
-		return
-	}
-
-	obj2 := 1
-	res, err = get_scan(obj2)
-	if err == nil || err.Error() != "object is not scannable: int" {
-		t.Errorf("object is not scannable error not raised")
-		return
-	}
-
-	obj3 := map[string]string{"key1": "hah1", "key2": "hah2", "key3": "hah3"}
-	res, err = get_scan(obj3)
-	if err != nil {
-		t.Errorf("failed to scan: %v", err)
-		return
-	}
-	res_v, ok := res.([]interface{})
-	if !ok {
-		t.Errorf("scanned result is not a slice")
-	}
-	if len(res_v) != 3 {
-		t.Errorf("scanned result is of wrong length")
-	}
-	if v, ok := res_v[0].(string); !ok || v != "hah1" {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if v, ok := res_v[1].(string); !ok || v != "hah2" {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if v, ok := res_v[2].(string); !ok || v != "hah3" {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-
-	obj4 := map[string]interface{}{
-		"key1": "abc",
-		"key2": 123,
-		"key3": map[string]interface{}{
-			"a": 1,
-			"b": 2,
-			"c": 3,
-		},
-		"key4": []interface{}{1, 2, 3},
-		"key5": nil,
-	}
-	res, err = get_scan(obj4)
-	res_v, ok = res.([]interface{})
-	if !ok {
-		t.Errorf("scanned result is not a slice")
-	}
-	if len(res_v) != 5 {
-		t.Errorf("scanned result is of wrong length")
-	}
-	if v, ok := res_v[0].(string); !ok || v != "abc" {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if v, ok := res_v[1].(int); !ok || v != 123 {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if v, ok := res_v[2].(map[string]interface{}); !ok || v["a"].(int) != 1 || v["b"].(int) != 2 || v["c"].(int) != 3 {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if v, ok := res_v[3].([]interface{}); !ok || v[0].(int) != 1 || v[1].(int) != 2 || v[2].(int) != 3 {
-		t.Errorf("scanned result contains unexpected value: %v", v)
-	}
-	if res_v[4] != nil {
-		t.Errorf("scanned result contains unexpected value: %v", res_v[4])
-	}
-}
-
-func Test_jsonpath_types_eval(t *testing.T) {
-	fset := token.NewFileSet()
-	res, err := types.Eval(fset, nil, 0, "1 < 2")
-	t.Logf("err: %v, res: %v, res.Type: %v, res.Value: %v, res.IsValue: %v", err, res, res.Type, res.Value, res.IsValue())
-}
-
-var tcase_parse_filter = []map[string]interface{}{
-	// 0
-	map[string]interface{}{
-		"filter":  "@.isbn",
-		"exp_lp":  "@.isbn",
-		"exp_op":  "exists",
-		"exp_rp":  "",
-		"exp_err": nil,
-	},
-	// 1
-	map[string]interface{}{
-		"filter":  "@.price < 10",
-		"exp_lp":  "@.price",
-		"exp_op":  "<",
-		"exp_rp":  "10",
-		"exp_err": nil,
-	},
-	// 2
-	map[string]interface{}{
-		"filter":  "@.price <= $.expensive",
-		"exp_lp":  "@.price",
-		"exp_op":  "<=",
-		"exp_rp":  "$.expensive",
-		"exp_err": nil,
-	},
-	// 3
-	map[string]interface{}{
-		"filter":  "@.author =~ /.*REES/i",
-		"exp_lp":  "@.author",
-		"exp_op":  "=~",
-		"exp_rp":  "/.*REES/i",
-		"exp_err": nil,
-	},
-
-	// 4
-	{
-		"filter": "@.author == 'Nigel Rees'",
-		"exp_lp": "@.author",
-		"exp_op": "==",
-		"exp_rp": "Nigel Rees",
-	},
-}
-
-func Test_jsonpath_parse_filter(t *testing.T) {
-
-	//for _, tcase := range tcase_parse_filter[4:] {
-	for _, tcase := range tcase_parse_filter {
-		lp, op, rp, _ := parse_filter(tcase["filter"].(string))
-		t.Log(tcase)
-		t.Logf("lp: %v, op: %v, rp: %v", lp, op, rp)
-		if lp != tcase["exp_lp"].(string) {
-			t.Errorf("%s(got) != %v(exp_lp)", lp, tcase["exp_lp"])
-			return
-		}
-		if op != tcase["exp_op"].(string) {
-			t.Errorf("%s(got) != %v(exp_op)", op, tcase["exp_op"])
-			return
-		}
-		if rp != tcase["exp_rp"].(string) {
-			t.Errorf("%s(got) != %v(exp_rp)", rp, tcase["exp_rp"])
-			return
-		}
-	}
-}
-
-var tcase_filter_get_from_explicit_path = []map[string]interface{}{
-	// 0
-	map[string]interface{}{
-		// 0 {"a": 1}
-		"obj":      map[string]interface{}{"a": 1},
-		"query":    "$.a",
-		"expected": 1,
-	},
-	map[string]interface{}{
-		// 1 {"a":{"b":1}}
-		"obj":      map[string]interface{}{"a": map[string]interface{}{"b": 1}},
-		"query":    "$.a.b",
-		"expected": 1,
-	},
-	map[string]interface{}{
-		// 2 {"a": {"b":1, "c":2}}
-		"obj":      map[string]interface{}{"a": map[string]interface{}{"b": 1, "c": 2}},
-		"query":    "$.a.c",
-		"expected": 2,
-	},
-	map[string]interface{}{
-		// 3 {"a": {"b":1}, "b": 2}
-		"obj":      map[string]interface{}{"a": map[string]interface{}{"b": 1}, "b": 2},
-		"query":    "$.a.b",
-		"expected": 1,
-	},
-	map[string]interface{}{
-		// 4 {"a": {"b":1}, "b": 2}
-		"obj":      map[string]interface{}{"a": map[string]interface{}{"b": 1}, "b": 2},
-		"query":    "$.b",
-		"expected": 2,
-	},
-	map[string]interface{}{
-		// 5 {'a': ['b',1]}
-		"obj":      map[string]interface{}{"a": []interface{}{"b", 1}},
-		"query":    "$.a[0]",
-		"expected": "b",
-	},
-}
-
-func Test_jsonpath_filter_get_from_explicit_path(t *testing.T) {
-
-	for idx, tcase := range tcase_filter_get_from_explicit_path {
-		obj := tcase["obj"]
-		query := tcase["query"].(string)
-		expected := tcase["expected"]
-
-		res, err := filter_get_from_explicit_path(obj, query)
-		t.Log(idx, err, res)
-		if err != nil {
-			t.Errorf("flatten_cases: failed: [%d] %v", idx, err)
-		}
-		// t.Logf("typeof(res): %v, typeof(expected): %v", reflect.TypeOf(res), reflect.TypeOf(expected))
-		if reflect.TypeOf(res) != reflect.TypeOf(expected) {
-			t.Errorf("different type: (res)%v != (expected)%v", reflect.TypeOf(res), reflect.TypeOf(expected))
-			continue
-		}
-		switch expected.(type) {
-		case map[string]interface{}:
-			if len(res.(map[string]interface{})) != len(expected.(map[string]interface{})) {
-				t.Errorf("two map with differnt lenght: (res)%v, (expected)%v", res, expected)
+			got, err := JsonPathLookup(doc, tc.path)
+			if tc.want == "" {
+				assert.Nil(t, got)
+				assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
+				return
 			}
-		default:
-			if res != expected {
-				t.Errorf("res(%v) != expected(%v)", res, expected)
-			}
-		}
+			require.NoError(t, err)
+			encoded, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(encoded))
+		})
 	}
 }
 
-var tcase_eval_filter = []map[string]interface{}{
-	// 0
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1},
-		"root": map[string]interface{}{},
-		"lp":   "@.a",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  true,
-	},
-	// 1
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1},
-		"root": map[string]interface{}{},
-		"lp":   "@.b",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  false,
-	},
-	// 2
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1},
-		"root": map[string]interface{}{"a": 1},
-		"lp":   "$.a",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  true,
-	},
-	// 3
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1},
-		"root": map[string]interface{}{"a": 1},
-		"lp":   "$.b",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  false,
-	},
-	// 4
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1, "b": map[string]interface{}{"c": 2}},
-		"root": map[string]interface{}{"a": 1, "b": map[string]interface{}{"c": 2}},
-		"lp":   "$.b.c",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  true,
-	},
-	// 5
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 1, "b": map[string]interface{}{"c": 2}},
-		"root": map[string]interface{}{},
-		"lp":   "$.b.a",
-		"op":   "exists",
-		"rp":   "",
-		"exp":  false,
-	},
+func TestTypedGoMapsAndSlices(t *testing.T) {
+	// map[string]string
+	m := map[string]string{"key1": "hah1", "key2": "hah2", "k": "short"}
+	got, err := JsonPathLookup(m, "$.key1")
+	require.NoError(t, err)
+	assert.Equal(t, "hah1", got)
 
-	// 6
-	map[string]interface{}{
-		"obj":  map[string]interface{}{"a": 3},
-		"root": map[string]interface{}{"a": 3},
-		"lp":   "$.a",
-		"op":   ">",
-		"rp":   "1",
-		"exp":  true,
-	},
-}
+	got, err = JsonPathLookup(m, "$.*")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{"short", "hah1", "hah2"}, got)
 
-func Test_jsonpath_eval_filter(t *testing.T) {
-	for idx, tcase := range tcase_eval_filter[1:] {
-		t.Logf("------------------------------")
-		obj := tcase["obj"].(map[string]interface{})
-		root := tcase["root"].(map[string]interface{})
-		lp := tcase["lp"].(string)
-		op := tcase["op"].(string)
-		rp := tcase["rp"].(string)
-		exp := tcase["exp"].(bool)
-		t.Logf("idx: %v, lp: %v, op: %v, rp: %v, exp: %v", idx, lp, op, rp, exp)
-		got, err := eval_filter(obj, root, lp, op, rp)
+	// []int
+	s := []int{10, 20, 30, 40}
+	got, err = JsonPathLookup(s, "$[0]")
+	require.NoError(t, err)
+	assert.Equal(t, 10, got)
 
-		if err != nil {
-			t.Errorf("idx: %v, failed to eval: %v", idx, err)
-			return
-		}
-		if got != exp {
-			t.Errorf("idx: %v, %v(got) != %v(exp)", idx, got, exp)
-		}
+	got, err = JsonPathLookup(s, "$[last]")
+	require.NoError(t, err)
+	assert.Equal(t, 40, got)
 
-	}
-}
+	got, err = JsonPathLookup(s, "$[1 to 2]")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{20, 30}, got)
 
-var (
-	ifc1 interface{} = "haha"
-	ifc2 interface{} = "ha ha"
-)
-var tcase_cmp_any = []map[string]interface{}{
+	got, err = JsonPathLookup(s, "$[*]")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{10, 20, 30, 40}, got)
 
-	map[string]interface{}{
-		"obj1": 1,
-		"obj2": 1,
-		"op":   "==",
-		"exp":  true,
-		"err":  nil,
-	},
-	map[string]interface{}{
-		"obj1": 1,
-		"obj2": 2,
-		"op":   "==",
-		"exp":  false,
-		"err":  nil,
-	},
-	map[string]interface{}{
-		"obj1": 1.1,
-		"obj2": 2.0,
-		"op":   "<",
-		"exp":  true,
-		"err":  nil,
-	},
-	map[string]interface{}{
-		"obj1": "1",
-		"obj2": "2.0",
-		"op":   "<",
-		"exp":  true,
-		"err":  nil,
-	},
-	map[string]interface{}{
-		"obj1": "1",
-		"obj2": "2.0",
-		"op":   ">",
-		"exp":  false,
-		"err":  nil,
-	},
-	map[string]interface{}{
-		"obj1": 1,
-		"obj2": 2,
-		"op":   "=~",
-		"exp":  false,
-		"err":  "op should only be <, <=, ==, >= and >",
-	}, {
-		"obj1": ifc1,
-		"obj2": ifc1,
-		"op":   "==",
-		"exp":  true,
-		"err":  nil,
-	}, {
-		"obj1": ifc2,
-		"obj2": ifc2,
-		"op":   "==",
-		"exp":  true,
-		"err":  nil,
-	}, {
-		"obj1": 20,
-		"obj2": "100",
-		"op":   ">",
-		"exp":  false,
-		"err":  nil,
-	},
-}
+	// []map[string]interface{}
+	objs := []map[string]interface{}{{"a": 1}, {"a": 2}}
+	got, err = JsonPathLookup(objs, "$[*].a")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{1, 2}, got)
 
-func Test_jsonpath_cmp_any(t *testing.T) {
-	for idx, tcase := range tcase_cmp_any {
-		//for idx, tcase := range tcase_cmp_any[8:] {
-		t.Logf("idx: %v, %v %v %v, exp: %v", idx, tcase["obj1"], tcase["op"], tcase["obj2"], tcase["exp"])
-		res, err := cmp_any(tcase["obj1"], tcase["obj2"], tcase["op"].(string))
-		exp := tcase["exp"].(bool)
-		exp_err := tcase["err"]
-		if exp_err != nil {
-			if err == nil {
-				t.Errorf("idx: %d error not raised: %v(exp)", idx, exp_err)
-				break
-			}
-		} else {
-			if err != nil {
-				t.Errorf("idx: %v, error: %v", idx, err)
-				break
-			}
-		}
-		if res != exp {
-			t.Errorf("idx: %v, %v(got) != %v(exp)", idx, res, exp)
-			break
-		}
-	}
-}
+	// Direct member access on slice returns ErrKeyError in MySQL.
+	got, err = JsonPathLookup(objs, "$.a")
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err))
 
-func Test_jsonpath_string_equal(t *testing.T) {
-	data := `{
-    "store": {
-        "book": [
-            {
-                "category": "reference",
-                "author": "Nigel Rees",
-                "title": "Sayings of the Century",
-                "price": 8.95
-            },
-            {
-                "category": "fiction",
-                "author": "Evelyn Waugh",
-                "title": "Sword of Honour",
-                "price": 12.99
-            },
-            {
-                "category": "fiction",
-                "author": "Herman Melville",
-                "title": "Moby Dick",
-                "isbn": "0-553-21311-3",
-                "price": 8.99
-            },
-            {
-                "category": "fiction",
-                "author": "J. R. R. Tolkien",
-                "title": "The Lord of the Rings",
-                "isbn": "0-395-19395-8",
-                "price": 22.99
-            }
-        ],
-        "bicycle": {
-            "color": "red",
-            "price": 19.95
-        }
-    },
-    "expensive": 10
-}`
-
-	var j interface{}
-
-	json.Unmarshal([]byte(data), &j)
-
-	res, err := JsonPathLookup(j, "$.store.book[?(@.author == 'Nigel Rees')].price")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatalf("err: %v", err)
-	}
-	if fmt.Sprintf("%v", res) != "[8.95]" {
-		t.Fatalf("not the same: %v", res)
-	}
+	// MaxUint32 index compiles and cleanly reports no match.
+	got, err = JsonPathLookup(s, "$[4294967295]")
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err))
+	assert.Equal(t, uint32(math.MaxUint32), MustCompile("$[4294967295]").legs[0].start.offset)
 }
 
 func Test_jsonpath_null_in_the_middle(t *testing.T) {
-	data := `{
-  "head_commit": null,
-}
-`
-
+	data := `{"head_commit": null}`
 	var j interface{}
-
-	json.Unmarshal([]byte(data), &j)
+	require.NoError(t, json.Unmarshal([]byte(data), &j))
 
 	res, err := JsonPathLookup(j, "$.head_commit.author.username")
-	t.Log(res, err)
-}
-
-func Test_jsonpath_num_cmp(t *testing.T) {
-	data := `{
-	"books": [ 
-                { "name": "My First Book", "price": 10 }, 
-		{ "name": "My Second Book", "price": 20 } 
-		]
-}`
-	var j interface{}
-	json.Unmarshal([]byte(data), &j)
-	res, err := JsonPathLookup(j, "$.books[?(@.price > 100)].name")
-	assert.True(t, ErrKeyError.Is(err), "expected missing-key error, got %v", err)
 	assert.Nil(t, res)
-}
-
-func BenchmarkJsonPathLookupCompiled(b *testing.B) {
-	c, err := Compile("$.store.book[0].price")
-	if err != nil {
-		b.Fatalf("%v", err)
-	}
-	for n := 0; n < b.N; n++ {
-		res, err := c.Lookup(json_data)
-		if res_v, ok := res.(float64); ok != true || res_v != 8.95 {
-			b.Errorf("$.store.book[0].price should be 8.95")
-		}
-		if err != nil {
-			b.Errorf("Unexpected error: %v", err)
-		}
-	}
-}
-
-func BenchmarkJsonPathLookup(b *testing.B) {
-	for n := 0; n < b.N; n++ {
-		res, err := JsonPathLookup(json_data, "$.store.book[0].price")
-		if res_v, ok := res.(float64); ok != true || res_v != 8.95 {
-			b.Errorf("$.store.book[0].price should be 8.95")
-		}
-		if err != nil {
-			b.Errorf("Unexpected error: %v", err)
-		}
-	}
-}
-
-func BenchmarkJsonPathLookup_0(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.expensive")
-	}
-}
-
-func BenchmarkJsonPathLookup_1(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[0].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_2(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[-1].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_3(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[0,1].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_4(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[0:2].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_5(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[?(@.isbn)].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_6(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[?(@.price > 10)].title")
-	}
-}
-
-func BenchmarkJsonPathLookup_7(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[?(@.price < $.expensive)].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_8(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[:].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_9(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[?(@.author == 'Nigel Rees')].price")
-	}
-}
-
-func BenchmarkJsonPathLookup_10(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		JsonPathLookup(json_data, "$.store.book[?(@.author =~ /(?i).*REES/)].price")
-	}
-}
-
-func TestReg(t *testing.T) {
-	r := regexp.MustCompile(`(?U).*REES`)
-	t.Log(r)
-	t.Log(r.Match([]byte(`Nigel Rees`)))
-
-	res, err := JsonPathLookup(json_data, "$.store.book[?(@.author =~ /(?i).*REES/ )].author")
-	t.Log(err, res)
-
-	author := res.([]interface{})[0].(string)
-	t.Log(author)
-	if author != "Nigel Rees" {
-		t.Fatal("should be `Nigel Rees` but got: ", author)
-	}
-}
-
-var tcases_reg_op = []struct {
-	Line string
-	Exp  string
-	Err  bool
-}{
-	{``, ``, true},
-	{`xxx`, ``, true},
-	{`/xxx`, ``, true},
-	{`xxx/`, ``, true},
-	{`'/xxx/'`, ``, true},
-	{`"/xxx/"`, ``, true},
-	{`/xxx/`, `xxx`, false},
-	{`/π/`, `π`, false},
-}
-
-func TestRegOp(t *testing.T) {
-	for idx, tcase := range tcases_reg_op {
-		t.Logf("idx: %v, tcase: %v", idx, tcase)
-		res, err := regFilterCompile(tcase.Line)
-		if tcase.Err == true {
-			if err == nil {
-				t.Fatal("expect err but got nil")
-			}
-		} else {
-			if res == nil || res.String() != tcase.Exp {
-				t.Fatal("different. res:", res)
-			}
-		}
-	}
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 }
 
 func Test_jsonpath_rootnode_is_array(t *testing.T) {
@@ -1200,22 +728,12 @@ func Test_jsonpath_rootnode_is_array(t *testing.T) {
 	"test": 14.34
 }]
 `
-
 	var j interface{}
-
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(data), &j))
 
 	res, err := JsonPathLookup(j, "$[0].test")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res == nil || res.(float64) != 12.34 {
-		t.Fatalf("different:  res:%v, exp: 123", res)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 12.34, res)
 }
 
 func Test_jsonpath_rootnode_is_array_range(t *testing.T) {
@@ -1227,128 +745,32 @@ func Test_jsonpath_rootnode_is_array_range(t *testing.T) {
 	"test": 14.34
 }]
 `
-
 	var j interface{}
+	require.NoError(t, json.Unmarshal([]byte(data), &j))
 
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := JsonPathLookup(j, "$[:1].test")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res == nil {
-		t.Fatal("res is nil")
-	}
-	ares := res.([]interface{})
-	for idx, v := range ares {
-		t.Logf("idx: %v, v: %v", idx, v)
-	}
-	if len(ares) != 2 {
-		t.Fatalf("len is not 2. got: %v", len(ares))
-	}
-	if ares[0].(float64) != 12.34 {
-		t.Fatalf("idx: 0, should be 12.34. got: %v", ares[0])
-	}
-	if ares[1].(float64) != 13.34 {
-		t.Fatalf("idx: 0, should be 12.34. got: %v", ares[1])
-	}
+	res, err := JsonPathLookup(j, "$[0 to 1].test")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{12.34, 13.34}, res)
 }
 
 func Test_jsonpath_rootnode_is_nested_array(t *testing.T) {
 	data := `[ [ {"test":1.1}, {"test":2.1} ], [ {"test":3.1}, {"test":4.1} ] ]`
-
 	var j interface{}
+	require.NoError(t, json.Unmarshal([]byte(data), &j))
 
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := JsonPathLookup(j, "$[0].[0].test")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res == nil || res.(float64) != 1.1 {
-		t.Fatalf("different:  res:%v, exp: 123", res)
-	}
+	res, err := JsonPathLookup(j, "$[0][0].test")
+	require.NoError(t, err)
+	assert.Equal(t, 1.1, res)
 }
 
 func Test_jsonpath_rootnode_is_nested_array_range(t *testing.T) {
 	data := `[ [ {"test":1.1}, {"test":2.1} ], [ {"test":3.1}, {"test":4.1} ] ]`
-
 	var j interface{}
+	require.NoError(t, json.Unmarshal([]byte(data), &j))
 
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := JsonPathLookup(j, "$[:1].[0].test")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res == nil {
-		t.Fatal("res is nil")
-	}
-	ares := res.([]interface{})
-	for idx, v := range ares {
-		t.Logf("idx: %v, v: %v", idx, v)
-	}
-	if len(ares) != 2 {
-		t.Fatalf("len is not 2. got: %v", len(ares))
-	}
-
-	//FIXME: `$[:1].[0].test` got wrong result
-	//if ares[0].(float64) != 1.1 {
-	//	t.Fatal("idx: 0, should be 1.1, got: %v", ares[0])
-	//}
-	//if ares[1].(float64) != 3.1 {
-	//	t.Fatal("idx: 0, should be 3.1, got: %v", ares[1])
-	//}
-}
-
-func TestNullSliceLookup(t *testing.T) {
-	data := `{ "abc": null }`
-
-	var j any
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-
-	res, err := JsonPathLookup(j, "$.abc[0]")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res != nil {
-		t.Fatal("res is not nil")
-	}
-}
-
-func TestNestedNullSliceLookup(t *testing.T) {
-	data := `{ "abc": [ null ] }`
-
-	var j any
-	err := json.Unmarshal([]byte(data), &j)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := JsonPathLookup(j, "$.abc[0][0]")
-	t.Log(res, err)
-	if err != nil {
-		t.Fatal("err:", err)
-	}
-	if res != nil {
-		t.Fatal("res is not nil")
-	}
+	res, err := JsonPathLookup(j, "$[0 to 1][0].test")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{1.1, 3.1}, res)
 }
 
 // A property lookup over a selection must distinguish no matching properties
@@ -1361,6 +783,10 @@ func TestWildcardPropertyMatches(t *testing.T) {
 		expected string
 	}{
 		{"missing", `[{}]`, `$[*].email`, ""},
+		{"empty object", `[{}]`, `$[0]`, "{}"},
+		{"wildcard empty object", `[{}]`, `$[*]`, "[{}]"},
+		{"empty array", `{"a":[]}'`, `$.a`, "[]"},
+		{"wildcard empty array", `{"a":[]}'`, `$.*`, "[[]]"},
 		{"all missing", `[{},{}]`, `$[*].email`, ""},
 		{"non-object candidates", `[null,1,"x",{}]`, `$[*].email`, ""},
 		{"nested array", `{"users":[{}]}`, `$.users[*].email`, ""},
@@ -1395,5 +821,21 @@ func TestWildcardPropertyMatches(t *testing.T) {
 				assert.JSONEq(t, tt.expected, string(encoded))
 			}
 		})
+	}
+}
+
+func BenchmarkJsonPathLookupCompiled(b *testing.B) {
+	c, err := Compile("$.store.book[0].price")
+	if err != nil {
+		b.Fatalf("%v", err)
+	}
+	for n := 0; n < b.N; n++ {
+		res, err := c.Lookup(json_data)
+		if res_v, ok := res.(float64); !ok || res_v != 8.95 {
+			b.Errorf("$.store.book[0].price should be 8.95")
+		}
+		if err != nil {
+			b.Errorf("Unexpected error: %v", err)
+		}
 	}
 }
