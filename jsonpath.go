@@ -1,4 +1,4 @@
-// Copyright 2015, 2021; oliver, DoltHub Authors
+// Copyright 2015, 2021, 2026; oliver, DoltHub Authors
 //
 // Use of this source code is governed by an MIT-style
 // license that can be found in the LICENSE file or at
@@ -7,22 +7,23 @@
 package jsonpath
 
 import (
-	"errors"
+	"encoding/binary"
 	"fmt"
-	"go/token"
-	"go/types"
+	"math"
 	"reflect"
-	"regexp"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	errKind "gopkg.in/src-d/go-errors.v1"
 )
 
-var ErrGetFromNullObj = errors.New("get attribute from null object")
+// ErrKeyError is returned when a valid JSON path matches no values in the document.
 var ErrKeyError = errKind.NewKind("key error: %s not found in object")
 
+// JsonPathLookup compiles jpath according to MySQL's JSON path specification
+// and evaluates it against obj.
 func JsonPathLookup(obj interface{}, jpath string) (interface{}, error) {
 	c, err := Compile(jpath)
 	if err != nil {
@@ -31,17 +32,41 @@ func JsonPathLookup(obj interface{}, jpath string) (interface{}, error) {
 	return c.Lookup(obj)
 }
 
+type legKind uint8
+
+const (
+	legMember         legKind = iota // .key or ."key"
+	legMemberWildcard                // .*
+	legArrayIndex                    // [N], [last], or [last-N]
+	legArrayWildcard                 // [*]
+	legArrayRange                    // [start to end]
+	legEllipsis                      // **
+)
+
+// arrayIndex represents an index into an array. |fromEnd| indicates offsets like [last-1],
+// which count from the end.
+type arrayIndex struct {
+	offset  uint32
+	fromEnd bool
+}
+
+// pathLeg is a single component of a JSON path
+type pathLeg struct {
+	kind  legKind
+	key   string
+	start arrayIndex
+	end   arrayIndex
+}
+
+// Compiled represents a parsed MySQL JSON path expression.
 type Compiled struct {
-	path  string
-	steps []step
+	path         string
+	legs         []pathLeg
+	canMatchMany bool
+	hasEllipsis  bool
 }
 
-type step struct {
-	op   string
-	key  string
-	args interface{}
-}
-
+// MustCompile compiles jpath and panics if it is not a valid MySQL JSON path.
 func MustCompile(jpath string) *Compiled {
 	c, err := Compile(jpath)
 	if err != nil {
@@ -50,799 +75,871 @@ func MustCompile(jpath string) *Compiled {
 	return c
 }
 
+// Compile parses a MySQL JSON path expression.
+//
+// Grammar (MySQL 8.0 / 8.4):
+//
+//	pathExpression := ws? '$' (ws? pathLeg)* ws?
+//	pathLeg        := member | arrayLocation | doubleAsterisk
+//	member         := '.' ws? ( keyName | '*' )
+//	arrayLocation  := '[' ws? ( '*' | arrayIndex ( ws+ 'to' ws+ arrayIndex )? ) ws? ']'
+//	arrayIndex     := nonNegativeInteger | 'last' ( ws? '-' ws? nonNegativeInteger )?
+//	keyName        := ECMAScriptIdentifier | doubleQuotedJSONString
+//	doubleAsterisk := '**'
 func Compile(jpath string) (*Compiled, error) {
-	tokens, err := tokenize(jpath)
-	if err != nil {
-		return nil, err
-	}
-	if len(tokens) == 0 {
-		return nil, fmt.Errorf("empty path")
-	}
-	if tokens[0] != "@" && tokens[0] != "$" {
-		return nil, fmt.Errorf("$ or @ should in front of path")
-	}
-	tokens = tokens[1:]
-	res := Compiled{
-		path:  jpath,
-		steps: make([]step, len(tokens)),
-	}
-	for i, token := range tokens {
-		op, key, args, err := parse_token(token)
-		if err != nil {
-			return nil, err
-		}
-		res.steps[i] = step{op, key, args}
-	}
-	return &res, nil
+	p := parser{src: jpath}
+	return p.parse()
 }
 
+// String returns a human-readable description of the compiled path.
 func (c *Compiled) String() string {
 	return fmt.Sprintf("Compiled lookup: %s", c.path)
 }
 
+// Lookup evaluates the compiled MySQL JSON path against obj.
+//
+// If the path matches no values in obj, Lookup returns nil and an ErrKeyError.
+// If the path cannot match multiple values (it contains no wildcards, ranges,
+// or ellipsis), Lookup returns the single matched value directly.
+// If the path can match multiple values (it contains .*, [*], [M to N], or **),
+// Lookup returns all matched values in a []interface{}.
 func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
-	var err error
-	for _, s := range c.steps {
-		// "key", "idx", "range", "filter", "scan"
-		switch s.op {
-		case "key":
-			obj, err = get_key(obj, s.key)
-			if err != nil {
-				return nil, err
-			}
-		case "idx":
-			if len(s.key) > 0 {
-				// no key `$[0].test`
-				obj, err = get_key(obj, s.key)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if obj == nil {
-				return nil, nil
-			}
-			args, ok := s.args.([]int)
+	if !c.canMatchMany {
+		return c.lookupSingle(obj)
+	}
+	return c.lookupMulti(obj)
+}
+
+func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
+	cur := obj
+	for _, leg := range c.legs {
+		switch leg.kind {
+		case legMember:
+			val, ok := lookupMember(cur, leg.key)
 			if !ok {
-				return nil, nil
+				return nil, ErrKeyError.New(leg.key)
 			}
-			argLen := len(args)
-			switch {
-			case argLen == 1:
-				obj, err = get_idx(obj, args[0])
-				if err != nil {
-					return nil, err
-				}
-			case argLen > 1:
-				res := make([]any, argLen)
-				for i, x := range args {
-					res[i], err = get_idx(obj, x)
-					if err != nil {
-						return nil, err
-					}
-				}
-				obj = res
-			default:
-				return nil, fmt.Errorf("cannot index on empty slice")
+			cur = val
+		case legArrayIndex:
+			val, ok := lookupArrayIndex(cur, leg.start)
+			if !ok {
+				return nil, ErrKeyError.New(c.path)
 			}
-		case "range", "wildcard":
-			if len(s.key) > 0 {
-				// no key `$[:1].test`
-				obj, err = get_key(obj, s.key)
-				if err != nil {
-					return nil, err
-				}
-			}
-			// An array wildcard over an empty slice matches no value. Keep this
-			// distinct from selecting an empty array or an explicit range.
-			if s.op == "wildcard" {
-				v := reflect.ValueOf(obj)
-				if v.Kind() == reflect.Slice && v.Len() == 0 {
-					return nil, ErrKeyError.New("[*]")
-				}
-			}
-			if argsv, ok := s.args.([2]interface{}); ok == true {
-				obj, err = get_range(obj, argsv[0], argsv[1])
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				return nil, fmt.Errorf("range args length should be 2")
-			}
-		case "filter":
-			obj, err = get_key(obj, s.key)
-			if err != nil {
-				return nil, err
-			}
-			obj, err = get_filtered(obj, obj, s.args.(string))
-			if err != nil {
-				return nil, err
-			}
-		case "scan":
-			obj, err = get_scan(obj)
-			if err != nil {
-				return nil, err
-			}
-			if obj == nil {
-				continue
-			}
-			// empty scan is NULL
-			if len(obj.([]interface{})) == 0 {
-				obj = nil
-			}
+			cur = val
 		default:
-			return nil, fmt.Errorf("unsupported jsonpath operation: %s", s.op)
+			return nil, fmt.Errorf("unsupported jsonpath leg kind: %d", leg.kind)
 		}
 	}
-	return obj, nil
+	return cur, nil
 }
 
-func tokenize(query string) ([]string, error) {
-	tokens := []string{}
-	//	token_start := false
-	//	token_end := false
-	token := ""
-	quoteChar := rune(0)
-
-	// fmt.Println("-------------------------------------------------- start")
-	for idx, x := range query {
-		if quoteChar != 0 {
-			if x == quoteChar {
-				quoteChar = 0
-				if token == "" {
-					// An empty quoted member name, as in `$.""`, is a key of its own.
-					tokens = append(tokens, token)
-				}
-			} else {
-				token += string(x)
-			}
-
-			continue
-		} else if x == '"' {
-			if token == "." {
-				token = ""
-			}
-
-			quoteChar = x
-			continue
-		}
-
-		token += string(x)
-		// //fmt.Printf("idx: %d, x: %s, token: %s, tokens: %v\n", idx, string(x), token, tokens)
-		if idx == 0 {
-			if token == "$" || token == "@" {
-				tokens = append(tokens, token[:])
-				token = ""
-				continue
-			} else {
-				return nil, fmt.Errorf("should start with '$'")
-			}
-		}
-		if token == "." {
-			continue
-		} else if token == ".." {
-			if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, "*")
-			}
-			token = "."
-			continue
-		} else {
-			// fmt.Println("else: ", string(x), token)
-			if strings.Contains(token, "[") {
-				// fmt.Println(" contains [ ")
-				if x == ']' && !strings.HasSuffix(token, "\\]") {
-					if token[0] == '.' {
-						tokens = append(tokens, token[1:])
-					} else {
-						tokens = append(tokens, token[:])
-					}
-					token = ""
-					continue
-				}
-			} else {
-				// fmt.Println(" doesn't contains [ ")
-				if x == '.' {
-					if token[0] == '.' {
-						tokens = append(tokens, token[1:len(token)-1])
-					} else {
-						tokens = append(tokens, token[:len(token)-1])
-					}
-					token = "."
-					continue
-				}
-			}
-		}
-	}
-
-	if quoteChar != 0 {
-		token = string(quoteChar) + token
-	}
-
-	if len(token) > 0 {
-		if token[0] == '.' {
-			token = token[1:]
-			if token != "*" {
-				tokens = append(tokens, token[:])
-			} else if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, token[:])
-			}
-		} else {
-			if token != "*" {
-				tokens = append(tokens, token[:])
-			} else if tokens[len(tokens)-1] != "*" {
-				tokens = append(tokens, token[:])
-			}
-		}
-	}
-	// fmt.Println("finished tokens: ", tokens)
-	// fmt.Println("================================================= done ")
-	return tokens, nil
+// evalState holds the current state machine while a lookup is running.
+// locBuf is only used when hasEllipsis is true, and holds a compact representation
+// of the current location in the document, used in seen to avoid returning duplicate results.
+type evalState struct {
+	legs        []pathLeg
+	hasEllipsis bool
+	results     []interface{}
+	seen        map[string]struct{}
+	locBuf      []byte
 }
 
-/*
-op: "root", "key", "idx", "range", "filter", "scan"
-*/
-func parse_token(token string) (op string, key string, args interface{}, err error) {
-	if token == "$" {
-		return "root", "$", nil, nil
+func (c *Compiled) lookupMulti(obj interface{}) (interface{}, error) {
+	st := evalState{
+		legs:        c.legs,
+		hasEllipsis: c.hasEllipsis,
 	}
-	if token == "*" {
-		return "scan", "*", nil, nil
+	st.eval(obj, 0)
+	if len(st.results) == 0 {
+		return nil, ErrKeyError.New(c.path)
 	}
+	return st.results, nil
+}
 
-	bracket_idx := strings.Index(token, "[")
-	if bracket_idx < 0 {
-		return "key", token, nil, nil
-	} else {
-		key = token[:bracket_idx]
-		tail := token[bracket_idx:]
-		if len(tail) < 3 {
-			err = fmt.Errorf("len(tail) should >=3, %v", tail)
+// These bytes can never appear in valid UTF-8, so it is safe to use them as a tag to mark the beginning
+// of a new leg in locBuf, and to disambiguate string keys and array indices.
+const (
+	locTagMember byte = 0xFF
+	locTagArray  byte = 0xFE
+)
+
+// pushMemberLoc appends a member key to locBuf and returns the original length so it can be popped later.
+func (st *evalState) pushMemberLoc(key string) int {
+	mark := len(st.locBuf)
+	if st.hasEllipsis {
+		st.locBuf = append(st.locBuf, locTagMember)
+		st.locBuf = append(st.locBuf, key...)
+	}
+	return mark
+}
+
+// pushMemberLoc appends an array index to locBuf and returns the original length so it can be popped later.
+func (st *evalState) pushArrayLoc(idx int) int {
+	mark := len(st.locBuf)
+	if st.hasEllipsis {
+		st.locBuf = append(st.locBuf, locTagArray)
+		st.locBuf = binary.AppendUvarint(st.locBuf, uint64(idx))
+	}
+	return mark
+}
+
+// popLoc undoes a push by truncating locBuf to a previous offset.
+func (st *evalState) popLoc(mark int) {
+	if st.hasEllipsis {
+		st.locBuf = st.locBuf[:mark]
+	}
+}
+
+func (st *evalState) recordMatch(val interface{}) {
+	if st.hasEllipsis {
+		if st.seen == nil {
+			st.seen = make(map[string]struct{})
+		}
+		if _, dup := st.seen[string(st.locBuf)]; dup {
 			return
 		}
-		tail = tail[1 : len(tail)-1]
+		st.seen[string(st.locBuf)] = struct{}{}
+	}
+	st.results = append(st.results, val)
+}
 
-		//fmt.Println(key, tail)
-		if strings.Contains(tail, "?") {
-			// filter -------------------------------------------------
-			op = "filter"
-			if strings.HasPrefix(tail, "?(") && strings.HasSuffix(tail, ")") {
-				args = strings.Trim(tail[2:len(tail)-1], " ")
-			}
+func (st *evalState) eval(cur interface{}, legIdx int) {
+	if legIdx == len(st.legs) {
+		st.recordMatch(cur)
+		return
+	}
+
+	leg := st.legs[legIdx]
+	nextIdx := legIdx + 1
+
+	switch leg.kind {
+	case legMember:
+		val, ok := lookupMember(cur, leg.key)
+		if !ok {
 			return
-		} else if strings.Contains(tail, ":") {
-			// range ----------------------------------------------
-			op = "range"
-			tails := strings.Split(tail, ":")
-			if len(tails) != 2 {
-				err = fmt.Errorf("only support one range(from, to): %v", tails)
+		}
+		mark := st.pushMemberLoc(leg.key)
+		st.eval(val, nextIdx)
+		st.popLoc(mark)
+
+	case legMemberWildcard:
+		st.forEachMember(cur, func(key string, val interface{}) {
+			mark := st.pushMemberLoc(key)
+			st.eval(val, nextIdx)
+			st.popLoc(mark)
+		})
+
+	case legArrayIndex:
+		if s, ok := cur.([]interface{}); ok {
+			pos, ok := resolveArrayIndex(len(s), leg.start)
+			if !ok {
 				return
 			}
-			var frm interface{}
-			var to interface{}
-			if frm, err = strconv.Atoi(strings.Trim(tails[0], " ")); err != nil {
-				if strings.Trim(tails[0], " ") == "" {
-					err = nil
-				}
-				frm = nil
-			}
-			if to, err = strconv.Atoi(strings.Trim(tails[1], " ")); err != nil {
-				if strings.Trim(tails[1], " ") == "" {
-					err = nil
-				}
-				to = nil
-			}
-			args = [2]interface{}{frm, to}
+			mark := st.pushArrayLoc(pos)
+			st.eval(s[pos], nextIdx)
+			st.popLoc(mark)
 			return
-		} else if tail == "*" {
-			op = "wildcard"
-			args = [2]interface{}{nil, nil}
+		}
+		if rv, ok := reflectSliceOrArray(cur); ok {
+			pos, ok := resolveArrayIndex(rv.Len(), leg.start)
+			if !ok {
+				return
+			}
+			mark := st.pushArrayLoc(pos)
+			st.eval(rv.Index(pos).Interface(), nextIdx)
+			st.popLoc(mark)
 			return
-		} else {
-			// idx ------------------------------------------------
-			op = "idx"
-			res := []int{}
-			for _, x := range strings.Split(tail, ",") {
-				if i, err := strconv.Atoi(strings.Trim(x, " ")); err == nil {
-					res = append(res, i)
-				} else {
-					return "", "", nil, err
-				}
-			}
-			args = res
 		}
-	}
-	return op, key, args, nil
-}
+		// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur itself.
+		if leg.start.offset == 0 {
+			st.eval(cur, nextIdx)
+		}
 
-func filter_get_from_explicit_path(obj interface{}, path string) (interface{}, error) {
-	steps, err := tokenize(path)
-	//fmt.Println("f: steps: ", steps, err)
-	//fmt.Println(path, steps)
-	if err != nil {
-		return nil, err
-	}
-	if steps[0] != "@" && steps[0] != "$" {
-		return nil, fmt.Errorf("$ or @ should in front of path")
-	}
-	steps = steps[1:]
-	xobj := obj
-	//fmt.Println("f: xobj", xobj)
-	for _, s := range steps {
-		op, key, args, err := parse_token(s)
-		// "key", "idx"
-		switch op {
-		case "key":
-			xobj, err = get_key(xobj, key)
-			if err != nil {
-				return nil, err
+	case legArrayWildcard:
+		// Per MySQL spec (WL#9831), [*] does NOT auto-wrap non-arrays.
+		if s, ok := cur.([]interface{}); ok {
+			for i, elem := range s {
+				mark := st.pushArrayLoc(i)
+				st.eval(elem, nextIdx)
+				st.popLoc(mark)
 			}
-		case "idx":
-			if len(args.([]int)) != 1 {
-				return nil, fmt.Errorf("don't support multiple index in filter")
-			}
-			xobj, err = get_key(xobj, key)
-			if err != nil {
-				return nil, err
-			}
-			xobj, err = get_idx(xobj, args.([]int)[0])
-			if err != nil {
-				return nil, err
-			}
-		default:
-			return nil, fmt.Errorf("unsupported jsonpath operation %s in filter", op)
+			return
 		}
-	}
-	return xobj, nil
-}
+		if rv, ok := reflectSliceOrArray(cur); ok {
+			n := rv.Len()
+			for i := 0; i < n; i++ {
+				mark := st.pushArrayLoc(i)
+				st.eval(rv.Index(i).Interface(), nextIdx)
+				st.popLoc(mark)
+			}
+		}
 
-func get_key(obj interface{}, key string) (interface{}, error) {
-	if reflect.TypeOf(obj) == nil {
-		return nil, ErrGetFromNullObj
-	}
-	switch reflect.TypeOf(obj).Kind() {
-	case reflect.Map:
-		// if obj came from stdlib json, its highly likely to be a map[string]interface{}
-		// in which case we can save having to iterate the map keys to work out if the
-		// key exists
-		if jsonMap, ok := obj.(map[string]interface{}); ok {
-			val, exists := jsonMap[key]
-			if !exists {
-				return nil, ErrKeyError.New(key)
+	case legArrayRange:
+		if s, ok := cur.([]interface{}); ok {
+			start, end, ok := resolveArrayRange(len(s), leg.start, leg.end)
+			if !ok {
+				return
 			}
-			return val, nil
-		}
-		for _, kv := range reflect.ValueOf(obj).MapKeys() {
-			//fmt.Println(kv.String())
-			if kv.String() == key {
-				return reflect.ValueOf(obj).MapIndex(kv).Interface(), nil
+			for i := start; i <= end; i++ {
+				mark := st.pushArrayLoc(i)
+				st.eval(s[i], nextIdx)
+				st.popLoc(mark)
 			}
+			return
 		}
-		return nil, ErrKeyError.New(key)
-	case reflect.Slice:
-		// slice we should get from all objects in it.
-		res := []interface{}{}
-		for i := 0; i < reflect.ValueOf(obj).Len(); i++ {
-			tmp, _ := get_idx(obj, i)
-			if v, err := get_key(tmp, key); err == nil {
-				res = append(res, v)
+		if rv, ok := reflectSliceOrArray(cur); ok {
+			start, end, ok := resolveArrayRange(rv.Len(), leg.start, leg.end)
+			if !ok {
+				return
 			}
+			for i := start; i <= end; i++ {
+				mark := st.pushArrayLoc(i)
+				st.eval(rv.Index(i).Interface(), nextIdx)
+				st.popLoc(mark)
+			}
+			return
 		}
-		// No successful property lookup is a missing key, not a matched
-		// empty array. Values such as null and [] still count as matches.
-		if len(res) == 0 {
-			return nil, ErrKeyError.New(key)
+		// Non-array auto-wraps as a single-element array (length 1).
+		if _, _, ok := resolveArrayRange(1, leg.start, leg.end); ok {
+			st.eval(cur, nextIdx)
 		}
-		return res, nil
-	default:
-		return nil, fmt.Errorf("object is not map")
-	}
-}
 
-func get_idx(obj interface{}, idx int) (interface{}, error) {
-	switch reflect.TypeOf(obj).Kind() {
-	case reflect.Slice:
-		length := reflect.ValueOf(obj).Len()
-		if idx >= 0 {
-			if idx >= length {
-				return nil, fmt.Errorf("index out of range: len: %v, idx: %v", length, idx)
-			}
-			return reflect.ValueOf(obj).Index(idx).Interface(), nil
-		} else {
-			// < 0
-			_idx := length + idx
-			if _idx < 0 {
-				return nil, fmt.Errorf("index out of range: len: %v, idx: %v", length, idx)
-			}
-			return reflect.ValueOf(obj).Index(_idx).Interface(), nil
-		}
-	default:
-		return nil, fmt.Errorf("object is not Slice")
-	}
-}
-
-func get_range(obj, frm, to interface{}) (interface{}, error) {
-	typeOfObj := reflect.TypeOf(obj)
-	if typeOfObj == nil {
-		return nil, ErrGetFromNullObj
-	}
-	switch typeOfObj.Kind() {
-	case reflect.Slice:
-		length := reflect.ValueOf(obj).Len()
-		_frm := 0
-		_to := length
-		if frm == nil {
-			frm = 0
-		}
-		if to == nil {
-			to = length - 1
-		}
-		if fv, ok := frm.(int); ok == true {
-			if fv < 0 {
-				_frm = length + fv
-			} else {
-				_frm = fv
-			}
-		}
-		if tv, ok := to.(int); ok == true {
-			if tv < 0 {
-				_to = length + tv + 1
-			} else {
-				_to = tv + 1
-			}
-		}
-		if _frm < 0 || _frm >= length {
-			return nil, fmt.Errorf("index [from] out of range: len: %v, from: %v", length, frm)
-		}
-		if _to < 0 || _to > length {
-			return nil, fmt.Errorf("index [to] out of range: len: %v, to: %v", length, to)
-		}
-		//fmt.Println("_frm, _to: ", _frm, _to)
-		res_v := reflect.ValueOf(obj).Slice(_frm, _to)
-		return res_v.Interface(), nil
-	default:
-		return nil, fmt.Errorf("object is not Slice")
-	}
-}
-
-func regFilterCompile(rule string) (*regexp.Regexp, error) {
-	runes := []rune(rule)
-	if len(runes) <= 2 {
-		return nil, errors.New("empty rule")
-	}
-
-	if runes[0] != '/' || runes[len(runes)-1] != '/' {
-		return nil, errors.New("invalid syntax. should be in `/pattern/` form")
-	}
-	runes = runes[1 : len(runes)-1]
-	return regexp.Compile(string(runes))
-}
-
-func get_filtered(obj, root interface{}, filter string) ([]interface{}, error) {
-	lp, op, rp, err := parse_filter(filter)
-	if err != nil {
-		return nil, err
-	}
-
-	res := []interface{}{}
-
-	switch reflect.TypeOf(obj).Kind() {
-	case reflect.Slice:
-		if op == "=~" {
-			// regexp
-			pat, err := regFilterCompile(rp)
-			if err != nil {
-				return nil, err
-			}
-
-			for i := 0; i < reflect.ValueOf(obj).Len(); i++ {
-				tmp := reflect.ValueOf(obj).Index(i).Interface()
-				ok, err := eval_reg_filter(tmp, root, lp, pat)
-				if err != nil {
-					return nil, err
-				}
-				if ok == true {
-					res = append(res, tmp)
-				}
-			}
-		} else {
-			for i := 0; i < reflect.ValueOf(obj).Len(); i++ {
-				tmp := reflect.ValueOf(obj).Index(i).Interface()
-				ok, err := eval_filter(tmp, root, lp, op, rp)
-				if err != nil {
-					return nil, err
-				}
-				if ok == true {
-					res = append(res, tmp)
-				}
-			}
-		}
-		return res, nil
-	case reflect.Map:
-		if op == "=~" {
-			// regexp
-			pat, err := regFilterCompile(rp)
-			if err != nil {
-				return nil, err
-			}
-
-			for _, kv := range reflect.ValueOf(obj).MapKeys() {
-				tmp := reflect.ValueOf(obj).MapIndex(kv).Interface()
-				ok, err := eval_reg_filter(tmp, root, lp, pat)
-				if err != nil {
-					return nil, err
-				}
-				if ok == true {
-					res = append(res, tmp)
-				}
-			}
-		} else {
-			for _, kv := range reflect.ValueOf(obj).MapKeys() {
-				tmp := reflect.ValueOf(obj).MapIndex(kv).Interface()
-				ok, err := eval_filter(tmp, root, lp, op, rp)
-				if err != nil {
-					return nil, err
-				}
-				if ok == true {
-					res = append(res, tmp)
-				}
-			}
-		}
-	default:
-		return nil, fmt.Errorf("don't support filter on this type: %v", reflect.TypeOf(obj).Kind())
-	}
-
-	return res, nil
-}
-
-func get_scan(obj interface{}) (interface{}, error) {
-	if reflect.TypeOf(obj) == nil {
-		return nil, nil
-	}
-	switch reflect.TypeOf(obj).Kind() {
-	case reflect.Map:
-		// iterate over keys in sorted by length, then alphabetically
-		var res []interface{}
-		if jsonMap, ok := obj.(map[string]interface{}); ok {
-			var sortedKeys []string
-			for k := range jsonMap {
-				sortedKeys = append(sortedKeys, k)
-			}
-			sort.Slice(sortedKeys, func(i, j int) bool {
-				if len(sortedKeys[i]) != len(sortedKeys[j]) {
-					return len(sortedKeys[i]) < len(sortedKeys[j])
-				}
-				return sortedKeys[i] < sortedKeys[j]
+	case legEllipsis:
+		// First try matching zero intermediate legs at the current node.
+		st.eval(cur, nextIdx)
+		// Then recursively descend into every child member or array element.
+		if m, ok := cur.(map[string]interface{}); ok {
+			forEachSortedMapMember(m, func(key string, val interface{}) {
+				mark := st.pushMemberLoc(key)
+				st.eval(val, legIdx)
+				st.popLoc(mark)
 			})
-			for _, k := range sortedKeys {
-				res = append(res, jsonMap[k])
-			}
-			return res, nil
+			return
 		}
-		keys := reflect.ValueOf(obj).MapKeys()
-		sort.Slice(keys, func(i, j int) bool {
-			ki, kj := keys[i].String(), keys[j].String()
-			if len(ki) != len(kj) {
-				return len(ki) < len(kj)
+		if s, ok := cur.([]interface{}); ok {
+			for i, elem := range s {
+				mark := st.pushArrayLoc(i)
+				st.eval(elem, legIdx)
+				st.popLoc(mark)
 			}
-			return ki < kj
-		})
-		for _, k := range keys {
-			res = append(res, reflect.ValueOf(obj).MapIndex(k).Interface())
+			return
 		}
-		return res, nil
-	case reflect.Slice:
-		// slice we should get from all objects in it.
-		var res []interface{}
-		for i := 0; i < reflect.ValueOf(obj).Len(); i++ {
-			tmp := reflect.ValueOf(obj).Index(i).Interface()
-			newObj, err := get_scan(tmp)
+		if cur == nil || isCommonScalar(cur) {
+			return
+		}
+		rv := reflect.ValueOf(cur)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.Type().Key().Kind() == reflect.String {
+				forEachSortedReflectMapMember(rv, func(key string, val interface{}) {
+					mark := st.pushMemberLoc(key)
+					st.eval(val, legIdx)
+					st.popLoc(mark)
+				})
+			}
+		case reflect.Slice, reflect.Array:
+			n := rv.Len()
+			for i := 0; i < n; i++ {
+				mark := st.pushArrayLoc(i)
+				st.eval(rv.Index(i).Interface(), legIdx)
+				st.popLoc(mark)
+			}
+		}
+	}
+}
+
+// forEachMember calls a provided function for each member of a map or struct, in sorted order by key.
+func (st *evalState) forEachMember(cur interface{}, fn func(key string, val interface{})) {
+	if m, ok := cur.(map[string]interface{}); ok {
+		forEachSortedMapMember(m, fn)
+		return
+	}
+	if cur == nil || isCommonScalar(cur) {
+		return
+	}
+	if _, ok := cur.([]interface{}); ok {
+		return
+	}
+	rv := reflect.ValueOf(cur)
+	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+		forEachSortedReflectMapMember(rv, fn)
+	}
+}
+
+func lookupMember(cur interface{}, key string) (interface{}, bool) {
+	if m, ok := cur.(map[string]interface{}); ok {
+		val, exists := m[key]
+		return val, exists
+	}
+	if cur == nil || isCommonScalar(cur) {
+		return nil, false
+	}
+	if _, ok := cur.([]interface{}); ok {
+		return nil, false
+	}
+	rv := reflect.ValueOf(cur)
+	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+		mv := rv.MapIndex(reflect.ValueOf(key).Convert(rv.Type().Key()))
+		if !mv.IsValid() {
+			return nil, false
+		}
+		return mv.Interface(), true
+	}
+	return nil, false
+}
+
+func lookupArrayIndex(cur interface{}, idx arrayIndex) (interface{}, bool) {
+	if s, ok := cur.([]interface{}); ok {
+		pos, ok := resolveArrayIndex(len(s), idx)
+		if !ok {
+			return nil, false
+		}
+		return s[pos], true
+	}
+	if rv, ok := reflectSliceOrArray(cur); ok {
+		pos, ok := resolveArrayIndex(rv.Len(), idx)
+		if !ok {
+			return nil, false
+		}
+		return rv.Index(pos).Interface(), true
+	}
+	// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur.
+	if idx.offset == 0 {
+		return cur, true
+	}
+	return nil, false
+}
+
+// reflectSliceOrArray returns the input value as a |reflect.Value| only if it's a slice or array.
+func reflectSliceOrArray(cur interface{}) (reflect.Value, bool) {
+	if cur == nil || isCommonScalar(cur) {
+		return reflect.Value{}, false
+	}
+	if _, ok := cur.(map[string]interface{}); ok {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(cur)
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		return rv, true
+	}
+	return reflect.Value{}, false
+}
+
+func isCommonScalar(v interface{}) bool {
+	switch v.(type) {
+	case string, bool, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveArrayRange computes the actual index from an |arrayIndex| for an array of a given length.
+func resolveArrayIndex(length int, idx arrayIndex) (int, bool) {
+	if length <= 0 {
+		return 0, false
+	}
+	if idx.fromEnd {
+		if uint64(idx.offset) >= uint64(length) {
+			return 0, false
+		}
+		return length - 1 - int(idx.offset), true
+	}
+	if uint64(idx.offset) >= uint64(length) {
+		return 0, false
+	}
+	return int(idx.offset), true
+}
+
+// resolveArrayRange computes the actual start and end indices from a pair of |arrayIndex| for an array of a given length.
+func resolveArrayRange(length int, start, end arrayIndex) (int, int, bool) {
+	if length <= 0 {
+		return 0, 0, false
+	}
+	var s, e int64
+	if start.fromEnd {
+		s = int64(length) - 1 - int64(start.offset)
+	} else {
+		s = int64(start.offset)
+	}
+	if end.fromEnd {
+		e = int64(length) - 1 - int64(end.offset)
+	} else {
+		e = int64(end.offset)
+	}
+	if s < 0 {
+		s = 0
+	}
+	if e >= int64(length) {
+		e = int64(length) - 1
+	}
+	if s > e {
+		return 0, 0, false
+	}
+	return int(s), int(e), true
+}
+
+// compareKeysMySQL compares two keys according to how MySQL compares keys.
+func compareKeysMySQL(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// forEachSortedMapMember calls a provided function for every key in a map, in MySQL sorted order.
+// It assumes that the map is a map[string]interface{}, which it usually is.
+func forEachSortedMapMember(m map[string]interface{}, fn func(key string, val interface{})) {
+	if len(m) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, compareKeysMySQL)
+	for _, k := range keys {
+		fn(k, m[k])
+	}
+}
+
+// forEachSortedReflectMapMember calls a provided function for every key in a map, in MySQL sorted order.
+// Because it uses reflection, it is slower than forEachSortedMapMember but works on all map types.
+func forEachSortedReflectMapMember(rv reflect.Value, fn func(key string, val interface{})) {
+	n := rv.Len()
+	if n == 0 {
+		return
+	}
+	mapKeys := rv.MapKeys()
+	slices.SortFunc(mapKeys, func(a, b reflect.Value) int {
+		return compareKeysMySQL(a.String(), b.String())
+	})
+	for _, kv := range mapKeys {
+		fn(kv.String(), rv.MapIndex(kv).Interface())
+	}
+}
+
+// parser parses a MySQL JSON path expression and stores the intermediate state.
+type parser struct {
+	src string
+	pos int
+}
+
+func (p *parser) parse() (*Compiled, error) {
+	p.skipWhitespace()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("Invalid JSON path expression. Empty path")
+	}
+	if p.src[p.pos] != '$' {
+		return nil, fmt.Errorf("Invalid JSON path expression. Path must start with '$', but received: '%s'", p.src)
+	}
+	p.pos++
+
+	compiled := &Compiled{path: p.src}
+
+	for {
+		p.skipWhitespace()
+		if p.pos >= len(p.src) {
+			break
+		}
+
+		switch p.src[p.pos] {
+		case '.':
+			leg, err := p.parseMemberLeg()
 			if err != nil {
 				return nil, err
 			}
-			res = append(res, newObj.([]interface{})...)
-		}
-		return res, nil
-	default:
-		return nil, fmt.Errorf("object is not scannable: %v", reflect.TypeOf(obj).Kind())
-	}
-}
-
-// @.isbn                 => @.isbn, exists, nil
-// @.price < 10           => @.price, <, 10
-// @.price <= $.expensive => @.price, <=, $.expensive
-// @.author =~ /.*REES/i  => @.author, match, /.*REES/i
-
-func parse_filter(filter string) (lp string, op string, rp string, err error) {
-	tmp := ""
-
-	stage := 0
-	str_embrace := false
-	for idx, c := range filter {
-		switch c {
-		case '\'':
-			if str_embrace == false {
-				str_embrace = true
-			} else {
-				switch stage {
-				case 0:
-					lp = tmp
-				case 1:
-					op = tmp
-				case 2:
-					rp = tmp
-				}
-				tmp = ""
+			if leg.kind == legMemberWildcard {
+				compiled.canMatchMany = true
 			}
-		case ' ':
-			if str_embrace == true {
-				tmp += string(c)
-				continue
-			}
-			switch stage {
-			case 0:
-				lp = tmp
-			case 1:
-				op = tmp
-			case 2:
-				rp = tmp
-			}
-			tmp = ""
+			compiled.legs = append(compiled.legs, leg)
 
-			stage += 1
-			if stage > 2 {
-				return "", "", "", errors.New(fmt.Sprintf("invalid char at %d: `%c`", idx, c))
+		case '[':
+			leg, err := p.parseArrayLeg()
+			if err != nil {
+				return nil, err
 			}
+			if leg.kind == legArrayWildcard || leg.kind == legArrayRange {
+				compiled.canMatchMany = true
+			}
+			compiled.legs = append(compiled.legs, leg)
+
+		case '*':
+			if err := p.parseEllipsisLeg(); err != nil {
+				return nil, err
+			}
+			compiled.canMatchMany = true
+			compiled.hasEllipsis = true
+			// Collapse consecutive ** legs into one to avoid redundant traversal.
+			if len(compiled.legs) == 0 || compiled.legs[len(compiled.legs)-1].kind != legEllipsis {
+				compiled.legs = append(compiled.legs, pathLeg{kind: legEllipsis})
+			}
+
 		default:
-			tmp += string(c)
+			return nil, fmt.Errorf("Invalid JSON path expression. Unexpected character '%c' at character %d of %s", p.src[p.pos], p.pos, p.src)
 		}
 	}
-	if tmp != "" {
-		switch stage {
-		case 0:
-			lp = tmp
-			op = "exists"
-		case 1:
-			op = tmp
-		case 2:
-			rp = tmp
-		}
-		tmp = ""
+
+	if len(compiled.legs) > 0 && compiled.legs[len(compiled.legs)-1].kind == legEllipsis {
+		return nil, fmt.Errorf("Invalid JSON path expression. Path may not end with '**' in %s", p.src)
 	}
-	return lp, op, rp, err
+
+	return compiled, nil
 }
 
-func parse_filter_v1(filter string) (lp string, op string, rp string, err error) {
-	tmp := ""
-	istoken := false
-	for _, c := range filter {
-		if istoken == false && c != ' ' {
-			istoken = true
+func (p *parser) parseMemberLeg() (pathLeg, error) {
+	p.pos++ // consume '.'
+	p.skipWhitespace()
+	if p.pos >= len(p.src) {
+		return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %d of %s", p.pos, p.src)
+	}
+
+	if p.src[p.pos] == '*' {
+		p.pos++
+		// Reject .** and .*** (MySQL forbids *** and a single * after .*).
+		if p.pos < len(p.src) && p.src[p.pos] == '*' {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Unexpected '*' at character %d of %s", p.pos, p.src)
 		}
-		if istoken == true && c == ' ' {
-			istoken = false
+		return pathLeg{kind: legMemberWildcard}, nil
+	}
+
+	if p.src[p.pos] == '"' {
+		key, err := p.parseQuotedKey()
+		if err != nil {
+			return pathLeg{}, err
 		}
-		if istoken == true {
-			tmp += string(c)
-		}
-		if istoken == false && tmp != "" {
-			if lp == "" {
-				lp = tmp[:]
-				tmp = ""
-			} else if op == "" {
-				op = tmp[:]
-				tmp = ""
-			} else if rp == "" {
-				rp = tmp[:]
-				tmp = ""
+		return pathLeg{kind: legMember, key: key}, nil
+	}
+
+	key, err := p.parseUnquotedKey()
+	if err != nil {
+		return pathLeg{}, err
+	}
+	return pathLeg{kind: legMember, key: key}, nil
+}
+
+func (p *parser) parseQuotedKey() (string, error) {
+	openPos := p.pos
+	p.pos++ // consume opening '"'
+
+	// Fast path: scan for closing quote without escapes or control chars.
+	start := p.pos
+	for p.pos < len(p.src) {
+		b := p.src[p.pos]
+		if b == '"' {
+			raw := p.src[start:p.pos]
+			p.pos++ // consume closing '"'
+			if !utf8.ValidString(raw) {
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 in quoted member name at character %d of %s", openPos, p.src)
 			}
+			return raw, nil
 		}
+		if b == '\\' {
+			break
+		}
+		if b < 0x20 {
+			return "", fmt.Errorf("Invalid JSON path expression. Unescaped control character in quoted member name at character %d of %s", p.pos, p.src)
+		}
+		p.pos++
 	}
-	if tmp != "" && lp == "" && op == "" && rp == "" {
-		lp = tmp[:]
-		op = "exists"
-		rp = ""
-		err = nil
-		return
-	} else if tmp != "" && rp == "" {
-		rp = tmp[:]
-		tmp = ""
-	}
-	return lp, op, rp, err
-}
 
-func eval_reg_filter(obj, root interface{}, lp string, pat *regexp.Regexp) (res bool, err error) {
-	if pat == nil {
-		return false, errors.New("nil pat")
+	if p.pos >= len(p.src) {
+		return "", fmt.Errorf("Invalid JSON path expression. Unterminated quoted member name at character %d of %s", openPos, p.src)
 	}
-	lp_v, err := get_lp_v(obj, root, lp)
-	if err != nil {
-		return false, err
-	}
-	switch v := lp_v.(type) {
-	case string:
-		return pat.MatchString(v), nil
-	default:
-		return false, errors.New("only string can match with regular expression")
-	}
-}
 
-func get_lp_v(obj, root interface{}, lp string) (interface{}, error) {
-	var lp_v interface{}
-	if strings.HasPrefix(lp, "@.") {
-		return filter_get_from_explicit_path(obj, lp)
-	} else if strings.HasPrefix(lp, "$.") {
-		return filter_get_from_explicit_path(root, lp)
-	} else {
-		lp_v = lp
-	}
-	return lp_v, nil
-}
+	// Slow path: decode JSON string escape sequences per RFC 8259.
+	var sb strings.Builder
+	sb.WriteString(p.src[start:p.pos])
 
-func eval_filter(obj, root interface{}, lp, op, rp string) (res bool, err error) {
-	lp_v, err := get_lp_v(obj, root, lp)
-
-	if op == "exists" {
-		return lp_v != nil, nil
-	} else if op == "=~" {
-		return false, fmt.Errorf("not implemented yet")
-	} else {
-		var rp_v interface{}
-		if strings.HasPrefix(rp, "@.") {
-			rp_v, err = filter_get_from_explicit_path(obj, rp)
-		} else if strings.HasPrefix(rp, "$.") {
-			rp_v, err = filter_get_from_explicit_path(root, rp)
+	for p.pos < len(p.src) {
+		b := p.src[p.pos]
+		if b == '"' {
+			p.pos++
+			return sb.String(), nil
+		}
+		if b < 0x20 {
+			return "", fmt.Errorf("Invalid JSON path expression. Unescaped control character in quoted member name at character %d of %s", p.pos, p.src)
+		}
+		if b == '\\' {
+			p.pos++
+			if p.pos >= len(p.src) {
+				return "", fmt.Errorf("Invalid JSON path expression. Unterminated escape sequence at character %d of %s", p.pos, p.src)
+			}
+			switch p.src[p.pos] {
+			case '"', '\\', '/':
+				sb.WriteByte(p.src[p.pos])
+				p.pos++
+			case 'b':
+				sb.WriteByte('\b')
+				p.pos++
+			case 'f':
+				sb.WriteByte('\f')
+				p.pos++
+			case 'n':
+				sb.WriteByte('\n')
+				p.pos++
+			case 'r':
+				sb.WriteByte('\r')
+				p.pos++
+			case 't':
+				sb.WriteByte('\t')
+				p.pos++
+			case 'u':
+				p.pos++
+				r1, err := p.parseHex4()
+				if err != nil {
+					return "", err
+				}
+				if utf16.IsSurrogate(r1) {
+					if r1 < 0xD800 || r1 > 0xDBFF {
+						return "", fmt.Errorf("Invalid JSON path expression. Invalid unicode surrogate at character %d of %s", p.pos, p.src)
+					}
+					if p.pos+2 > len(p.src) || p.src[p.pos] != '\\' || p.src[p.pos+1] != 'u' {
+						return "", fmt.Errorf("Invalid JSON path expression. Missing low surrogate at character %d of %s", p.pos, p.src)
+					}
+					p.pos += 2
+					r2, err := p.parseHex4()
+					if err != nil {
+						return "", err
+					}
+					if r2 < 0xDC00 || r2 > 0xDFFF {
+						return "", fmt.Errorf("Invalid JSON path expression. Invalid low surrogate at character %d of %s", p.pos, p.src)
+					}
+					sb.WriteRune(utf16.DecodeRune(r1, r2))
+				} else {
+					sb.WriteRune(r1)
+				}
+			default:
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid escape sequence '\\%c' at character %d of %s", p.src[p.pos], p.pos, p.src)
+			}
+			continue
+		}
+		if b < 0x80 {
+			sb.WriteByte(b)
+			p.pos++
 		} else {
-			rp_v = rp
+			r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+			if r == utf8.RuneError && size == 1 {
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
+			}
+			sb.WriteRune(r)
+			p.pos += size
 		}
-		//fmt.Printf("lp_v: %v, rp_v: %v\n", lp_v, rp_v)
-		return cmp_any(lp_v, rp_v, op)
 	}
+
+	return "", fmt.Errorf("Invalid JSON path expression. Unterminated quoted member name at character %d of %s", openPos, p.src)
 }
 
-func isNumber(o interface{}) bool {
-	switch v := o.(type) {
-	case int, int8, int16, int32, int64:
-		return true
-	case uint, uint8, uint16, uint32, uint64:
-		return true
-	case float32, float64:
-		return true
-	case string:
-		_, err := strconv.ParseFloat(v, 64)
-		if err == nil {
-			return true
+func (p *parser) parseHex4() (rune, error) {
+	if p.pos+4 > len(p.src) {
+		return 0, fmt.Errorf("Invalid JSON path expression. Incomplete unicode escape at character %d of %s", p.pos, p.src)
+	}
+	var val rune
+	for i := 0; i < 4; i++ {
+		c := p.src[p.pos+i]
+		var d rune
+		switch {
+		case '0' <= c && c <= '9':
+			d = rune(c - '0')
+		case 'a' <= c && c <= 'f':
+			d = rune(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			d = rune(c-'A') + 10
+		default:
+			return 0, fmt.Errorf("Invalid JSON path expression. Invalid hex digit '%c' at character %d of %s", c, p.pos+i, p.src)
+		}
+		val = (val << 4) | d
+	}
+	p.pos += 4
+	return val, nil
+}
+
+func (p *parser) parseUnquotedKey() (string, error) {
+	start := p.pos
+	r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+	if r == utf8.RuneError && size == 1 {
+		return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
+	}
+	if !isUnquotedKeyStart(r) {
+		return "", fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %d of %s", p.pos, p.src)
+	}
+	p.pos += size
+
+	for p.pos < len(p.src) {
+		b := p.src[p.pos]
+		if b < 0x80 {
+			if !isUnquotedKeyPartASCII(b) {
+				break
+			}
+			p.pos++
 		} else {
-			return false
+			r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+			if r == utf8.RuneError && size == 1 {
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
+			}
+			p.pos += size
 		}
 	}
-	return false
+
+	return p.src[start:p.pos], nil
 }
 
-func cmp_any(obj1, obj2 interface{}, op string) (bool, error) {
-	switch op {
-	case "<", "<=", "==", ">=", ">":
-	default:
-		return false, fmt.Errorf("op should only be <, <=, ==, >= and >")
+func (p *parser) parseArrayLeg() (pathLeg, error) {
+	p.pos++ // consume '['
+	p.skipWhitespace()
+	if p.pos >= len(p.src) {
+		return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
 	}
 
-	var exp string
-	if isNumber(obj1) && isNumber(obj2) {
-		exp = fmt.Sprintf(`%v %s %v`, obj1, op, obj2)
-	} else {
-		exp = fmt.Sprintf(`"%v" %s "%v"`, obj1, op, obj2)
+	if p.src[p.pos] == '*' {
+		p.pos++
+		p.skipWhitespace()
+		if p.pos >= len(p.src) {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+		}
+		if p.src[p.pos] != ']' {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Expected ']' at character %d of %s", p.pos, p.src)
+		}
+		p.pos++
+		return pathLeg{kind: legArrayWildcard}, nil
 	}
-	//fmt.Println("exp: ", exp)
-	fset := token.NewFileSet()
-	res, err := types.Eval(fset, nil, 0, exp)
+
+	startIdx, err := p.parseArrayIndex()
 	if err != nil {
-		return false, err
-	}
-	if res.IsValue() == false || (res.Value.String() != "false" && res.Value.String() != "true") {
-		return false, fmt.Errorf("result should only be true or false")
-	}
-	if res.Value.String() == "true" {
-		return true, nil
+		return pathLeg{}, err
 	}
 
-	return false, nil
+	wsStart := p.pos
+	p.skipWhitespace()
+	if p.pos >= len(p.src) {
+		return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+	}
+
+	if p.src[p.pos] == ']' {
+		p.pos++
+		return pathLeg{kind: legArrayIndex, start: startIdx}, nil
+	}
+
+	if p.pos > wsStart && strings.HasPrefix(p.src[p.pos:], "to") {
+		p.pos += 2
+		afterTo := p.pos
+		p.skipWhitespace()
+		if p.pos == afterTo {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Expected whitespace after 'to' at character %d of %s", p.pos, p.src)
+		}
+		if p.pos >= len(p.src) {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+		}
+
+		endIdx, err := p.parseArrayIndex()
+		if err != nil {
+			return pathLeg{}, err
+		}
+
+		p.skipWhitespace()
+		if p.pos >= len(p.src) {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+		}
+		if p.src[p.pos] != ']' {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Expected ']' at character %d of %s", p.pos, p.src)
+		}
+		p.pos++
+
+		// Per MySQL WL#9831 F-4: reject ranges whose start is statically after end.
+		if !startIdx.fromEnd && !endIdx.fromEnd && startIdx.offset > endIdx.offset {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Range start cannot be greater than range end in %s", p.src)
+		}
+		if startIdx.fromEnd && endIdx.fromEnd && startIdx.offset < endIdx.offset {
+			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Range start cannot be greater than range end in %s", p.src)
+		}
+
+		return pathLeg{kind: legArrayRange, start: startIdx, end: endIdx}, nil
+	}
+
+	return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Expected ']' at character %d of %s", p.pos, p.src)
+}
+
+func (p *parser) parseArrayIndex() (arrayIndex, error) {
+	if p.pos >= len(p.src) {
+		return arrayIndex{}, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+	}
+
+	if strings.HasPrefix(p.src[p.pos:], "last") {
+		endOfLast := p.pos + 4
+		if endOfLast == len(p.src) || !isUnquotedKeyPartASCII(p.src[endOfLast]) {
+			p.pos = endOfLast
+			p.skipWhitespace()
+			if p.pos < len(p.src) && p.src[p.pos] == '-' {
+				p.pos++
+				p.skipWhitespace()
+				offset, err := p.parseUint32()
+				if err != nil {
+					return arrayIndex{}, err
+				}
+				return arrayIndex{offset: offset, fromEnd: true}, nil
+			}
+			p.pos = endOfLast
+			return arrayIndex{offset: 0, fromEnd: true}, nil
+		}
+	}
+
+	offset, err := p.parseUint32()
+	if err != nil {
+		return arrayIndex{}, err
+	}
+	return arrayIndex{offset: offset, fromEnd: false}, nil
+}
+
+func (p *parser) parseUint32() (uint32, error) {
+	if p.pos >= len(p.src) {
+		return 0, fmt.Errorf("Invalid JSON path expression. Missing ']'")
+	}
+	if p.src[p.pos] < '0' || p.src[p.pos] > '9' {
+		return 0, fmt.Errorf("Invalid JSON path expression. Expected non-negative integer at character %d of %s", p.pos, p.src)
+	}
+	var val uint64
+	start := p.pos
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		val = val*10 + uint64(p.src[p.pos]-'0')
+		if val > math.MaxUint32 {
+			return 0, fmt.Errorf("Invalid JSON path expression. Array index out of range at character %d of %s", start, p.src)
+		}
+		p.pos++
+	}
+	return uint32(val), nil
+}
+
+func (p *parser) parseEllipsisLeg() error {
+	if p.pos+1 >= len(p.src) || p.src[p.pos+1] != '*' {
+		return fmt.Errorf("Invalid JSON path expression. Expected '**' at character %d of %s", p.pos, p.src)
+	}
+	p.pos += 2
+	if p.pos < len(p.src) && p.src[p.pos] == '*' {
+		return fmt.Errorf("Invalid JSON path expression. '***' is not allowed at character %d of %s", p.pos, p.src)
+	}
+	return nil
+}
+
+func (p *parser) skipWhitespace() {
+	for p.pos < len(p.src) && isASCIIWhitespace(p.src[p.pos]) {
+		p.pos++
+	}
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func isUnquotedKeyStart(r rune) bool {
+	if r < 0x80 {
+		return ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || r == '_' || r == '$'
+	}
+	return true
+}
+
+func isUnquotedKeyPartASCII(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_' || b == '$'
 }
