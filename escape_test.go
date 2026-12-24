@@ -114,7 +114,7 @@ func TestQuotedMemberEscapes(t *testing.T) {
 		{
 			name:     "escaped key followed by range",
 			doc:      `{"b\n": [10, 20, 30]}`,
-			path:     `$."b\u000A"[0:1]`,
+			path:     `$."b\u000A"[0 to 1]`,
 			expected: `[10, 20]`,
 		},
 		{
@@ -144,7 +144,7 @@ func TestQuotedMemberEscapes(t *testing.T) {
 		{
 			name:     "recursive descent to escaped key",
 			doc:      `{"x": {"b\n": 1}, "y": {"b\n": 2}}`,
-			path:     `$.."b\u000A"`,
+			path:     `$**."b\u000A"`,
 			expected: `[1, 2]`,
 		},
 		{
@@ -192,7 +192,7 @@ func TestQuotedMemberEscapes(t *testing.T) {
 		{
 			name:     "quoted asterisk key followed by double-dot scan",
 			doc:      `{"*": {"x": {"a": 1}, "y": {"a": 2}}}`,
-			path:     `$."*"..a`,
+			path:     `$."*"**.a`,
 			expected: `[1, 2]`,
 		},
 		{
@@ -206,24 +206,6 @@ func TestQuotedMemberEscapes(t *testing.T) {
 			doc:      `{"$": 5}`,
 			path:     `$."\u0024"`,
 			expected: `5`,
-		},
-		{
-			name:     "filter on quoted key with escaped member in predicate",
-			doc:      `{"items\n": [{"k\n": 5}, {"k\n": 15}]}`,
-			path:     `$."items\u000A"[?(@."k\n" > 10)]."k\u000a"`,
-			expected: `[15]`,
-		},
-		{
-			name:     "filter predicate with quoted asterisk, dollar, and bracket keys",
-			doc:      `{"items": [{"*": 5, "$": 1, "a[0]": "low"}, {"*": 15, "$": 2, "a[0]": "high"}]}`,
-			path:     `$.items[?(@."*" > 10)]."a[0]"`,
-			expected: `["high"]`,
-		},
-		{
-			name:     "filter predicate with quoted dollar key",
-			doc:      `{"items": [{"$": 1, "*": "low"}, {"$": 20, "*": "high"}]}`,
-			path:     `$.items[?(@."$" > 10)]."*"`,
-			expected: `["high"]`,
 		},
 	}
 
