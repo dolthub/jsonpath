@@ -204,7 +204,7 @@ func TestCompileInvalidPaths(t *testing.T) {
 		{"unquoted key with punctuation", "$.a@b"},
 		{"unterminated quote", `$."unterminated`},
 		{"invalid escape in quoted key", `$."a\'b"`},
-		{"invalid hex escape in quoted key", `$."\x41"`},
+		{`\x hex escapes are not supported by MySQL`, `$."\x41"`},
 		{"incomplete unicode escape", `$."\u12"`},
 		{"non-hex unicode escape", `$."\u123g"`},
 		{"lone high surrogate", `$."\uD83D"`},
@@ -282,7 +282,7 @@ func TestMySQLQuotedAndUnquotedKeys(t *testing.T) {
 		"*": 16,
 		"**": 17,
 		"emoji😀": 18,
-		"": 19
+		"": 19,
 	}`
 	var doc interface{}
 	require.NoError(t, json.Unmarshal([]byte(docJSON), &doc))
@@ -785,8 +785,8 @@ func TestWildcardPropertyMatches(t *testing.T) {
 		{"missing", `[{}]`, `$[*].email`, ""},
 		{"empty object", `[{}]`, `$[0]`, "{}"},
 		{"wildcard empty object", `[{}]`, `$[*]`, "[{}]"},
-		{"empty array", `{"a":[]}'`, `$.a`, "[]"},
-		{"wildcard empty array", `{"a":[]}'`, `$.*`, "[[]]"},
+		{"empty array", `{"a":[]}`, `$.a`, "[]"},
+		{"wildcard empty array", `{"a":[]}`, `$.*`, "[[]]"},
 		{"all missing", `[{},{}]`, `$[*].email`, ""},
 		{"non-object candidates", `[null,1,"x",{}]`, `$[*].email`, ""},
 		{"nested array", `{"users":[{}]}`, `$.users[*].email`, ""},
@@ -796,7 +796,11 @@ func TestWildcardPropertyMatches(t *testing.T) {
 		{"present then missing", `[{"email":"x"}, {}]`, `$[*].email`, `["x"]`},
 		{"null value", `[{"email":null}, {}]`, `$[*].email`, `[null]`},
 		{"empty array value", `[{"email":[]}, {}]`, `$[*].email`, `[[]]`},
+		{"empty array wildcard", `[{"email":[]}, {}]`, `$[*][*]`, `[]`},
 		{"empty object value", `[{"email":{}}, {}]`, `$[*].email`, `[{}]`},
+		{"empty object wildcard", `[{"email":{}}, {}]`, `$[*].email.*`, `[]`},
+		{"distinguish between a single array result and multiple results", `[{"a":[1,11]},{"a":[2,22]}]`, `$[*].a[1]`, `[11, 22]`},
+
 		{"empty root", `[]`, `$`, `[]`},
 		{"empty member", `{"email":[]}`, `$.email`, `[]`},
 		{"null member", `{"email":null}`, `$.email`, `null`},
