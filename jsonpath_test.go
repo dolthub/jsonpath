@@ -834,33 +834,34 @@ func TestCanMatchDuplicates(t *testing.T) {
 	tests := []struct {
 		path               string
 		canMatchDuplicates bool
+		hasMultiEllipsis   bool
 	}{
-		{"$", false},
-		{"$.a", false},
-		{"$.*", false},
-		{"$[*]", false},
-		{"$[0 to 5]", false},
-		{"$**.x", false},
-		{"$**.*", false},
-		{"$**[*]", false},
-		{"$**[1]", false},
-		{"$**[last-1]", false},
-		{"$**[1 to 5]", false},
-		{"$**[0 to last-1]", false},
-		{"$**[last-2 to last-1]", false},
-		{"$[0]**.x", false},
-		{"$** **.x", false},
-		{"$**.a**.b", true},
-		{"$**[0]", true},
-		{"$**[last]", true},
-		{"$**[last-0]", true},
-		{"$**[0 to 0]", true},
-		{"$**[0 to 5]", true},
-		{"$**[0 to last]", true},
-		{"$**[last to last]", true},
-		{"$**[last-3 to 2]", true},
-		{"$.x**.a[0].b", true},
-		{"$**.a**.b[0]", true},
+		{"$", false, false},
+		{"$.a", false, false},
+		{"$.*", false, false},
+		{"$[*]", false, false},
+		{"$[0 to 5]", false, false},
+		{"$**.x", false, false},
+		{"$**.*", false, false},
+		{"$**[*]", false, false},
+		{"$**[1]", false, false},
+		{"$**[last-1]", false, false},
+		{"$**[1 to 5]", false, false},
+		{"$**[0 to last-1]", false, false},
+		{"$**[last-2 to last-1]", false, false},
+		{"$[0]**.x", false, false},
+		{"$** **.x", false, false},
+		{"$**.a**.b", true, true},
+		{"$**[0]", true, false},
+		{"$**[last]", true, false},
+		{"$**[last-0]", true, false},
+		{"$**[0 to 0]", true, false},
+		{"$**[0 to 5]", true, false},
+		{"$**[0 to last]", true, false},
+		{"$**[last to last]", true, false},
+		{"$**[last-3 to 2]", true, false},
+		{"$.x**.a[0].b", true, false},
+		{"$**.a**.b[0]", true, true},
 	}
 
 	for _, tc := range tests {
@@ -868,8 +869,35 @@ func TestCanMatchDuplicates(t *testing.T) {
 			c, err := Compile(tc.path)
 			require.NoError(t, err)
 			assert.Equal(t, tc.canMatchDuplicates, c.canMatchDuplicates, "canMatchDuplicates for %s", tc.path)
+			assert.Equal(t, tc.hasMultiEllipsis, c.hasMultiEllipsis, "hasMultiEllipsis for %s", tc.path)
 		})
 	}
+}
+
+func TestMultiEllipsisNoBacktrackingBlowup(t *testing.T) {
+	var doc interface{} = 1
+	for i := 0; i < 24; i++ {
+		doc = map[string]interface{}{"a": doc}
+	}
+
+	// No-match case: without memoizing visited (location, legIdx) states, this triggers
+	// tens of millions of eval calls.
+	noMatchPath := "$" + strings.Repeat("**.a", 12) + ".missing"
+	c := MustCompile(noMatchPath)
+	res, err := c.Lookup(doc)
+	assert.Nil(t, res)
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
+
+	// Matching case: depths 12..24 each match once, in outer-to-inner order.
+	matchPath := "$" + strings.Repeat("**.a", 12)
+	cm := MustCompile(matchPath)
+	res, err = cm.Lookup(doc)
+	require.NoError(t, err)
+	matches, ok := res.([]interface{})
+	require.True(t, ok)
+	assert.Len(t, matches, 13)
+	// Innermost match should be the leaf value 1.
+	assert.Equal(t, 1, matches[len(matches)-1])
 }
 
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {
@@ -884,6 +912,22 @@ func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 		}
 		if err != nil {
 			b.Errorf("Unexpected error: %v", err)
+		}
+	}
+}
+
+func BenchmarkMultiEllipsisNoMatch(b *testing.B) {
+	var doc interface{} = 1
+	for i := 0; i < 24; i++ {
+		doc = map[string]interface{}{"a": doc}
+	}
+	c := MustCompile("$" + strings.Repeat("**.a", 12) + ".missing")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := c.Lookup(doc)
+		if !ErrKeyError.Is(err) {
+			b.Fatalf("expected ErrKeyError, got %v", err)
 		}
 	}
 }

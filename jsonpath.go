@@ -78,6 +78,8 @@ type Compiled struct {
 	legs               []pathLeg
 	canMatchMany       bool
 	canMatchDuplicates bool
+	hasMultiEllipsis   bool
+	firstEllipsisIdx   int
 }
 
 // MustCompile compiles jpath and panics if it is not a valid MySQL JSON path.
@@ -149,12 +151,16 @@ func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
 
 // evalState holds the current state machine while a lookup is running.
 // locBuf is only used when canMatchDuplicates is true, and holds a compact representation
-// of the current location in the document, used in seen to avoid returning duplicate results.
+// of the current location in the document, used in seen (for final deduplication) and
+// visited (for memoizing intermediate multi-ellipsis states).
 type evalState struct {
 	legs               []pathLeg
 	canMatchDuplicates bool
+	hasMultiEllipsis   bool
+	firstEllipsisIdx   int
 	results            []interface{}
 	seen               map[string]struct{}
+	visited            []map[string]struct{}
 	locBuf             []byte
 }
 
@@ -162,6 +168,8 @@ func (c *Compiled) lookupMulti(obj interface{}) (interface{}, error) {
 	st := evalState{
 		legs:               c.legs,
 		canMatchDuplicates: c.canMatchDuplicates,
+		hasMultiEllipsis:   c.hasMultiEllipsis,
+		firstEllipsisIdx:   c.firstEllipsisIdx,
 	}
 	st.eval(obj, 0)
 	if len(st.results) == 0 {
@@ -319,6 +327,20 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 		}
 
 	case legEllipsis:
+		if st.hasMultiEllipsis && legIdx > st.firstEllipsisIdx {
+			if st.visited == nil {
+				st.visited = make([]map[string]struct{}, len(st.legs))
+			}
+			seenAtLeg := st.visited[legIdx]
+			if seenAtLeg == nil {
+				seenAtLeg = make(map[string]struct{})
+				st.visited[legIdx] = seenAtLeg
+			}
+			if _, ok := seenAtLeg[string(st.locBuf)]; ok {
+				return
+			}
+			seenAtLeg[string(st.locBuf)] = struct{}{}
+		}
 		// First try matching zero intermediate legs at the current node.
 		st.eval(cur, nextIdx)
 		// Then recursively descend into every child member or array element.
@@ -603,19 +625,20 @@ func (p *parser) parse() (*Compiled, error) {
 	// Determine whether the path can match the same document location more than once,
 	// matching MySQL's path_gives_duplicates(): duplicate elimination is only needed when
 	// an ellipsis is followed by another ellipsis or an auto-wrapping leg.
-	seenEllipsis := false
-	for _, leg := range compiled.legs {
+	firstEllipsis := -1
+	for i, leg := range compiled.legs {
 		if leg.kind == legEllipsis {
-			if seenEllipsis {
+			if firstEllipsis < 0 {
+				firstEllipsis = i
+			} else {
+				compiled.hasMultiEllipsis = true
 				compiled.canMatchDuplicates = true
-				break
 			}
-			seenEllipsis = true
-		} else if seenEllipsis && leg.isAutowrap() {
+		} else if firstEllipsis >= 0 && leg.isAutowrap() {
 			compiled.canMatchDuplicates = true
-			break
 		}
 	}
+	compiled.firstEllipsisIdx = firstEllipsis
 
 	return compiled, nil
 }
