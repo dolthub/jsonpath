@@ -702,20 +702,25 @@ func (p *parser) parseQuotedKey() (string, error) {
 	openPos := p.pos
 	p.pos++ // consume opening '"'
 
-	// Fast path: scan for closing quote without escapes or control chars.
 	start := p.pos
+	hasEscape := false
 	for p.pos < len(p.src) {
 		b := p.src[p.pos]
 		if b == '"' {
 			raw := p.src[start:p.pos]
 			p.pos++ // consume closing '"'
-			if !utf8.ValidString(raw) {
-				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 in quoted member name at character %d of %s", openPos, p.src)
+			if !hasEscape {
+				if !utf8.ValidString(raw) {
+					return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 in quoted member name at character %d of %s", openPos, p.src)
+				}
+				return raw, nil
 			}
-			return raw, nil
+			return p.decodeJSONString(raw, start)
 		}
 		if b == '\\' {
-			break
+			hasEscape = true
+			p.pos += 2
+			continue
 		}
 		if b < 0x20 {
 			return "", fmt.Errorf("Invalid JSON path expression. Unescaped control character in quoted member name at character %d of %s", p.pos, p.src)
@@ -723,100 +728,102 @@ func (p *parser) parseQuotedKey() (string, error) {
 		p.pos++
 	}
 
-	if p.pos >= len(p.src) {
-		return "", fmt.Errorf("Invalid JSON path expression. Unterminated quoted member name at character %d of %s", openPos, p.src)
-	}
+	return "", fmt.Errorf("Invalid JSON path expression. Unterminated quoted member name at character %d of %s", openPos, p.src)
+}
 
-	// Slow path: decode JSON string escape sequences per RFC 8259.
+// decodeJSONString validates UTF-8 and decodes RFC 8259 JSON string escape sequences in raw
+// (the contents of a quoted or unquoted member name, without surrounding quotes).
+func (p *parser) decodeJSONString(raw string, basePos int) (string, error) {
 	var sb strings.Builder
-	sb.WriteString(p.src[start:p.pos])
+	sb.Grow(len(raw))
 
-	for p.pos < len(p.src) {
-		b := p.src[p.pos]
+	for i := 0; i < len(raw); {
+		b := raw[i]
 		if b == '"' {
-			p.pos++
-			return sb.String(), nil
+			return "", fmt.Errorf("Invalid JSON path expression. Unexpected '\"' in member name at character %d of %s", basePos+i, p.src)
 		}
 		if b < 0x20 {
-			return "", fmt.Errorf("Invalid JSON path expression. Unescaped control character in quoted member name at character %d of %s", p.pos, p.src)
+			return "", fmt.Errorf("Invalid JSON path expression. Unescaped control character in member name at character %d of %s", basePos+i, p.src)
 		}
 		if b == '\\' {
-			p.pos++
-			if p.pos >= len(p.src) {
-				return "", fmt.Errorf("Invalid JSON path expression. Unterminated escape sequence at character %d of %s", p.pos, p.src)
+			i++
+			if i >= len(raw) {
+				return "", fmt.Errorf("Invalid JSON path expression. Unterminated escape sequence at character %d of %s", basePos+i, p.src)
 			}
-			switch p.src[p.pos] {
+			switch raw[i] {
 			case '"', '\\', '/':
-				sb.WriteByte(p.src[p.pos])
-				p.pos++
+				sb.WriteByte(raw[i])
+				i++
 			case 'b':
 				sb.WriteByte('\b')
-				p.pos++
+				i++
 			case 'f':
 				sb.WriteByte('\f')
-				p.pos++
+				i++
 			case 'n':
 				sb.WriteByte('\n')
-				p.pos++
+				i++
 			case 'r':
 				sb.WriteByte('\r')
-				p.pos++
+				i++
 			case 't':
 				sb.WriteByte('\t')
-				p.pos++
+				i++
 			case 'u':
-				p.pos++
-				r1, err := p.parseHex4()
+				i++
+				r1, err := p.parseHex4(raw, i, basePos)
 				if err != nil {
 					return "", err
 				}
+				i += 4
 				if utf16.IsSurrogate(r1) {
 					if r1 < 0xD800 || r1 > 0xDBFF {
-						return "", fmt.Errorf("Invalid JSON path expression. Invalid unicode surrogate at character %d of %s", p.pos, p.src)
+						return "", fmt.Errorf("Invalid JSON path expression. Invalid unicode surrogate at character %d of %s", basePos+i, p.src)
 					}
-					if p.pos+2 > len(p.src) || p.src[p.pos] != '\\' || p.src[p.pos+1] != 'u' {
-						return "", fmt.Errorf("Invalid JSON path expression. Missing low surrogate at character %d of %s", p.pos, p.src)
+					if i+2 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+						return "", fmt.Errorf("Invalid JSON path expression. Missing low surrogate at character %d of %s", basePos+i, p.src)
 					}
-					p.pos += 2
-					r2, err := p.parseHex4()
+					i += 2
+					r2, err := p.parseHex4(raw, i, basePos)
 					if err != nil {
 						return "", err
 					}
+					i += 4
 					if r2 < 0xDC00 || r2 > 0xDFFF {
-						return "", fmt.Errorf("Invalid JSON path expression. Invalid low surrogate at character %d of %s", p.pos, p.src)
+						return "", fmt.Errorf("Invalid JSON path expression. Invalid low surrogate at character %d of %s", basePos+i, p.src)
 					}
 					sb.WriteRune(utf16.DecodeRune(r1, r2))
 				} else {
 					sb.WriteRune(r1)
 				}
 			default:
-				return "", fmt.Errorf("Invalid JSON path expression. Invalid escape sequence '\\%c' at character %d of %s", p.src[p.pos], p.pos, p.src)
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid escape sequence '\\%c' at character %d of %s", raw[i], basePos+i, p.src)
 			}
 			continue
 		}
 		if b < 0x80 {
 			sb.WriteByte(b)
-			p.pos++
+			i++
 		} else {
-			r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+			r, size := utf8.DecodeRuneInString(raw[i:])
 			if r == utf8.RuneError && size == 1 {
-				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
+				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", basePos+i, p.src)
 			}
 			sb.WriteRune(r)
-			p.pos += size
+			i += size
 		}
 	}
 
-	return "", fmt.Errorf("Invalid JSON path expression. Unterminated quoted member name at character %d of %s", openPos, p.src)
+	return sb.String(), nil
 }
 
-func (p *parser) parseHex4() (rune, error) {
-	if p.pos+4 > len(p.src) {
-		return 0, fmt.Errorf("Invalid JSON path expression. Incomplete unicode escape at character %d of %s", p.pos, p.src)
+func (p *parser) parseHex4(raw string, offset, basePos int) (rune, error) {
+	if offset+4 > len(raw) {
+		return 0, fmt.Errorf("Invalid JSON path expression. Incomplete unicode escape at character %d of %s", basePos+offset, p.src)
 	}
 	var val rune
 	for i := 0; i < 4; i++ {
-		c := p.src[p.pos+i]
+		c := raw[offset+i]
 		var d rune
 		switch {
 		case '0' <= c && c <= '9':
@@ -826,11 +833,10 @@ func (p *parser) parseHex4() (rune, error) {
 		case 'A' <= c && c <= 'F':
 			d = rune(c-'A') + 10
 		default:
-			return 0, fmt.Errorf("Invalid JSON path expression. Invalid hex digit '%c' at character %d of %s", c, p.pos+i, p.src)
+			return 0, fmt.Errorf("Invalid JSON path expression. Invalid hex digit '%c' at character %d of %s", c, basePos+offset+i, p.src)
 		}
 		val = (val << 4) | d
 	}
-	p.pos += 4
 	return val, nil
 }
 

@@ -239,6 +239,9 @@ func TestCompileInvalidPaths(t *testing.T) {
 		{"extra closing bracket", "$.a]"},
 		{"invalid UTF-8 in unquoted key", "$.\xff"},
 		{"invalid UTF-8 in quoted key", "$.\"\xff\""},
+		{"invalid UTF-8 before newline escape in quoted key", "$.\"\xff\\n\""},
+		{"invalid UTF-8 after newline escape in quoted key", "$.\"\\n\xff\""},
+		{"invalid UTF-8 before unicode escape in quoted key", "$.\"\xff\\u0061\""},
 		{"wildcard with trailing text in brackets", "$[*a]"},
 	}
 
