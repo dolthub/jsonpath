@@ -282,7 +282,7 @@ func TestMySQLQuotedAndUnquotedKeys(t *testing.T) {
 		"*": 16,
 		"**": 17,
 		"emoji😀": 18,
-		"": 19,
+		"": 19
 	}`
 	var doc interface{}
 	require.NoError(t, json.Unmarshal([]byte(docJSON), &doc))
@@ -796,9 +796,10 @@ func TestWildcardPropertyMatches(t *testing.T) {
 		{"present then missing", `[{"email":"x"}, {}]`, `$[*].email`, `["x"]`},
 		{"null value", `[{"email":null}, {}]`, `$[*].email`, `[null]`},
 		{"empty array value", `[{"email":[]}, {}]`, `$[*].email`, `[[]]`},
-		{"empty array wildcard", `[{"email":[]}, {}]`, `$[*][*]`, `[]`},
+		{"empty array wildcard", `[{"email":[]}, {}]`, `$[*][*]`, ""},
+		{"empty nested array wildcard", `[{"email":[]}, {}]`, `$[*].email[*]`, ""},
 		{"empty object value", `[{"email":{}}, {}]`, `$[*].email`, `[{}]`},
-		{"empty object wildcard", `[{"email":{}}, {}]`, `$[*].email.*`, `[]`},
+		{"empty object wildcard", `[{"email":{}}, {}]`, `$[*].email.*`, ""},
 		{"distinguish between a single array result and multiple results", `[{"a":[1,11]},{"a":[2,22]}]`, `$[*].a[1]`, `[11, 22]`},
 
 		{"empty root", `[]`, `$`, `[]`},
