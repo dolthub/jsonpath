@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -842,32 +843,34 @@ func (p *parser) parseHex4(raw string, offset, basePos int) (rune, error) {
 
 func (p *parser) parseUnquotedKey() (string, error) {
 	start := p.pos
-	r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-	if r == utf8.RuneError && size == 1 {
-		return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
-	}
-	if !isUnquotedKeyStart(r) {
-		return "", fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %d of %s", p.pos, p.src)
-	}
-	p.pos += size
-
+	hasEscape := false
 	for p.pos < len(p.src) {
 		b := p.src[p.pos]
-		if b < 0x80 {
-			if !isUnquotedKeyPartASCII(b) {
-				break
-			}
-			p.pos++
-		} else {
-			r, size := utf8.DecodeRuneInString(p.src[p.pos:])
-			if r == utf8.RuneError && size == 1 {
-				return "", fmt.Errorf("Invalid JSON path expression. Invalid UTF-8 at character %d of %s", p.pos, p.src)
-			}
-			p.pos += size
+		if isASCIIWhitespace(b) || b == '[' || b == '.' || b == '*' {
+			break
+		}
+		if b == '\\' {
+			hasEscape = true
+		}
+		p.pos++
+	}
+	if p.pos == start {
+		return "", fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %d of %s", start, p.src)
+	}
+
+	key := p.src[start:p.pos]
+	if hasEscape {
+		var err error
+		key, err = p.decodeJSONString(key, start)
+		if err != nil {
+			return "", err
 		}
 	}
 
-	return p.src[start:p.pos], nil
+	if !isECMAScriptIdentifier(key) {
+		return "", fmt.Errorf("Invalid JSON path expression. Invalid member name at character %d of %s", start, p.src)
+	}
+	return key, nil
 }
 
 func (p *parser) parseArrayLeg() (pathLeg, error) {
@@ -952,7 +955,7 @@ func (p *parser) parseArrayIndex() (arrayIndex, error) {
 
 	if strings.HasPrefix(p.src[p.pos:], "last") {
 		endOfLast := p.pos + 4
-		if endOfLast == len(p.src) || !isUnquotedKeyPartASCII(p.src[endOfLast]) {
+		if endOfLast == len(p.src) || !isASCIIIdentPart(p.src[endOfLast]) {
 			p.pos = endOfLast
 			p.skipWhitespace()
 			if p.pos < len(p.src) && p.src[p.pos] == '-' {
@@ -1016,13 +1019,60 @@ func isASCIIWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
 }
 
-func isUnquotedKeyStart(r rune) bool {
-	if r < 0x80 {
-		return ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || r == '_' || r == '$'
+// isECMAScriptIdentifier reports whether name is a valid ECMAScript 5.1 IdentifierName
+// (after Unicode escape sequences have been decoded), matching MySQL's is_ecmascript_identifier.
+func isECMAScriptIdentifier(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); {
+		b := name[i]
+		if b < 0x80 {
+			if i == 0 {
+				if !isASCIIIdentStart(b) {
+					return false
+				}
+			} else if !isASCIIIdentPart(b) {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(name[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		if i == 0 {
+			if !isECMAScriptIdentStart(r) {
+				return false
+			}
+		} else if !isECMAScriptIdentPart(r) {
+			return false
+		}
+		i += size
 	}
 	return true
 }
 
-func isUnquotedKeyPartASCII(b byte) bool {
+func isASCIIIdentStart(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || b == '_' || b == '$'
+}
+
+func isASCIIIdentPart(b byte) bool {
 	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_' || b == '$'
+}
+
+func isECMAScriptIdentStart(r rune) bool {
+	return unicode.IsLetter(r) || unicode.Is(unicode.Nl, r)
+}
+
+func isECMAScriptIdentPart(r rune) bool {
+	return unicode.IsLetter(r) ||
+		unicode.Is(unicode.Nl, r) ||
+		unicode.Is(unicode.Nd, r) ||
+		unicode.Is(unicode.Mn, r) ||
+		unicode.Is(unicode.Mc, r) ||
+		unicode.Is(unicode.Pc, r) ||
+		r == 0x200C || // <ZWNJ>
+		r == 0x200D // <ZWJ>
 }

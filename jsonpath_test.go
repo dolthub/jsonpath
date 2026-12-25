@@ -242,6 +242,19 @@ func TestCompileInvalidPaths(t *testing.T) {
 		{"invalid UTF-8 before newline escape in quoted key", "$.\"\xff\\n\""},
 		{"invalid UTF-8 after newline escape in quoted key", "$.\"\\n\xff\""},
 		{"invalid UTF-8 before unicode escape in quoted key", "$.\"\xff\\u0061\""},
+		{"invalid UTF-8 before unicode escape in unquoted key", "$.\xff\\u0061"},
+		{"unquoted emoji", "$.😀"},
+		{"unquoted em-dash", "$.a—x"},
+		{"unquoted unicode escaped digit start", `$.\u0030`},
+		{"unquoted unicode escaped emoji", `$.\uD83D\uDE00`},
+		{"unquoted escaped newline", `$.a\nb`},
+		{"unquoted escaped space", `$.a\u0020b`},
+		{"unquoted escaped asterisk", `$.\u002a`},
+		{"unquoted combining mark start", "$.\u0300"},
+		{"unquoted connector punctuation start", "$.\u203F"},
+		{"unquoted trailing backslash", `$.a\`},
+		{"unquoted invalid escape", `$.a\q`},
+		{"unquoted embedded quote with escape", `$.a"\u0062`},
 		{"wildcard with trailing text in brackets", "$[*a]"},
 	}
 
@@ -316,6 +329,52 @@ func TestMySQLQuotedAndUnquotedKeys(t *testing.T) {
 		{`$."emoji\uD83D\uDE00"`, 18.0},
 		{`$."\u0073imple"`, 1.0},
 		{`$.""`, 19.0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := JsonPathLookup(doc, tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMySQLUnquotedUnicodeEscapesAndIdentifiers(t *testing.T) {
+	doc := map[string]interface{}{
+		"a":        map[string]interface{}{"b": 1.0},
+		"ab":       []interface{}{10.0, 20.0},
+		"$":        3.0,
+		"_":        4.0,
+		"a0":       5.0,
+		"café":     6.0,
+		"a\u0300":  7.0,  // combining grave accent (Mn)
+		"a\u203Fb": 8.0,  // connector punctuation undertie (Pc)
+		"a\u200Cb": 9.0,  // ZWNJ
+		"a\u200Db": 10.0, // ZWJ
+		"\u2160":   11.0, // Roman numeral one (Nl)
+		"a\u0660":  12.0, // Arabic-Indic digit zero (Nd)
+	}
+
+	tests := []struct {
+		path string
+		want interface{}
+	}{
+		{`$.\u0061.b`, 1.0},
+		{`$.a\u0062[1]`, 20.0},
+		{`$.\u0024`, 3.0},
+		{`$.\u005F`, 4.0},
+		{`$.a\u0030`, 5.0},
+		{`$.caf\u00e9`, 6.0},
+		{`$.a\u0300`, 7.0},
+		{"$.a\u0300", 7.0},
+		{`$.a\u203Fb`, 8.0},
+		{"$.a\u203Fb", 8.0},
+		{`$.a\u200Cb`, 9.0},
+		{`$.a\u200Db`, 10.0},
+		{`$.\u2160`, 11.0},
+		{"$.\u2160", 11.0},
+		{`$.a\u0660`, 12.0},
 	}
 
 	for _, tc := range tests {
