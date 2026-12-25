@@ -9,6 +9,7 @@ package jsonpath
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -829,6 +830,48 @@ func TestWildcardPropertyMatches(t *testing.T) {
 	}
 }
 
+func TestCanMatchDuplicates(t *testing.T) {
+	tests := []struct {
+		path               string
+		canMatchDuplicates bool
+	}{
+		{"$", false},
+		{"$.a", false},
+		{"$.*", false},
+		{"$[*]", false},
+		{"$[0 to 5]", false},
+		{"$**.x", false},
+		{"$**.*", false},
+		{"$**[*]", false},
+		{"$**[1]", false},
+		{"$**[last-1]", false},
+		{"$**[1 to 5]", false},
+		{"$**[0 to last-1]", false},
+		{"$**[last-2 to last-1]", false},
+		{"$[0]**.x", false},
+		{"$** **.x", false},
+		{"$**.a**.b", true},
+		{"$**[0]", true},
+		{"$**[last]", true},
+		{"$**[last-0]", true},
+		{"$**[0 to 0]", true},
+		{"$**[0 to 5]", true},
+		{"$**[0 to last]", true},
+		{"$**[last to last]", true},
+		{"$**[last-3 to 2]", true},
+		{"$.x**.a[0].b", true},
+		{"$**.a**.b[0]", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			c, err := Compile(tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.canMatchDuplicates, c.canMatchDuplicates, "canMatchDuplicates for %s", tc.path)
+		})
+	}
+}
+
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 	c, err := Compile("$.store.book[0].price")
 	if err != nil {
@@ -841,6 +884,28 @@ func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 		}
 		if err != nil {
 			b.Errorf("Unexpected error: %v", err)
+		}
+	}
+}
+
+func BenchmarkEllipsisNoDuplicatesLongKey(b *testing.B) {
+	items := make([]interface{}, 1024)
+	for i := range items {
+		items[i] = map[string]interface{}{"x": i}
+	}
+	doc := map[string]interface{}{
+		strings.Repeat("k", 4096): items,
+	}
+	c := MustCompile("$**.x")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := c.Lookup(doc)
+		if err != nil {
+			b.Fatalf("unexpected error: %v", err)
+		}
+		if len(res.([]interface{})) != 1024 {
+			b.Fatalf("expected 1024 results, got %d", len(res.([]interface{})))
 		}
 	}
 }

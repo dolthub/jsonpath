@@ -58,12 +58,26 @@ type pathLeg struct {
 	end   arrayIndex
 }
 
+// isAutowrap reports whether this leg can match a non-array value by
+// auto-wrapping it as a single-element array (matching MySQL's Json_path_leg::is_autowrap).
+func (l pathLeg) isAutowrap() bool {
+	switch l.kind {
+	case legArrayIndex:
+		return l.start.offset == 0
+	case legArrayRange:
+		_, _, ok := resolveArrayRange(1, l.start, l.end)
+		return ok
+	default:
+		return false
+	}
+}
+
 // Compiled represents a parsed MySQL JSON path expression.
 type Compiled struct {
-	path         string
-	legs         []pathLeg
-	canMatchMany bool
-	hasEllipsis  bool
+	path               string
+	legs               []pathLeg
+	canMatchMany       bool
+	canMatchDuplicates bool
 }
 
 // MustCompile compiles jpath and panics if it is not a valid MySQL JSON path.
@@ -134,20 +148,20 @@ func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
 }
 
 // evalState holds the current state machine while a lookup is running.
-// locBuf is only used when hasEllipsis is true, and holds a compact representation
+// locBuf is only used when canMatchDuplicates is true, and holds a compact representation
 // of the current location in the document, used in seen to avoid returning duplicate results.
 type evalState struct {
-	legs        []pathLeg
-	hasEllipsis bool
-	results     []interface{}
-	seen        map[string]struct{}
-	locBuf      []byte
+	legs               []pathLeg
+	canMatchDuplicates bool
+	results            []interface{}
+	seen               map[string]struct{}
+	locBuf             []byte
 }
 
 func (c *Compiled) lookupMulti(obj interface{}) (interface{}, error) {
 	st := evalState{
-		legs:        c.legs,
-		hasEllipsis: c.hasEllipsis,
+		legs:               c.legs,
+		canMatchDuplicates: c.canMatchDuplicates,
 	}
 	st.eval(obj, 0)
 	if len(st.results) == 0 {
@@ -166,17 +180,17 @@ const (
 // pushMemberLoc appends a member key to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushMemberLoc(key string) int {
 	mark := len(st.locBuf)
-	if st.hasEllipsis {
+	if st.canMatchDuplicates {
 		st.locBuf = append(st.locBuf, locTagMember)
 		st.locBuf = append(st.locBuf, key...)
 	}
 	return mark
 }
 
-// pushMemberLoc appends an array index to locBuf and returns the original length so it can be popped later.
+// pushArrayLoc appends an array index to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushArrayLoc(idx int) int {
 	mark := len(st.locBuf)
-	if st.hasEllipsis {
+	if st.canMatchDuplicates {
 		st.locBuf = append(st.locBuf, locTagArray)
 		st.locBuf = binary.AppendUvarint(st.locBuf, uint64(idx))
 	}
@@ -185,13 +199,13 @@ func (st *evalState) pushArrayLoc(idx int) int {
 
 // popLoc undoes a push by truncating locBuf to a previous offset.
 func (st *evalState) popLoc(mark int) {
-	if st.hasEllipsis {
+	if st.canMatchDuplicates {
 		st.locBuf = st.locBuf[:mark]
 	}
 }
 
 func (st *evalState) recordMatch(val interface{}) {
-	if st.hasEllipsis {
+	if st.canMatchDuplicates {
 		if st.seen == nil {
 			st.seen = make(map[string]struct{})
 		}
@@ -572,7 +586,6 @@ func (p *parser) parse() (*Compiled, error) {
 				return nil, err
 			}
 			compiled.canMatchMany = true
-			compiled.hasEllipsis = true
 			// Collapse consecutive ** legs into one to avoid redundant traversal.
 			if len(compiled.legs) == 0 || compiled.legs[len(compiled.legs)-1].kind != legEllipsis {
 				compiled.legs = append(compiled.legs, pathLeg{kind: legEllipsis})
@@ -585,6 +598,23 @@ func (p *parser) parse() (*Compiled, error) {
 
 	if len(compiled.legs) > 0 && compiled.legs[len(compiled.legs)-1].kind == legEllipsis {
 		return nil, fmt.Errorf("Invalid JSON path expression. Path may not end with '**' in %s", p.src)
+	}
+
+	// Determine whether the path can match the same document location more than once,
+	// matching MySQL's path_gives_duplicates(): duplicate elimination is only needed when
+	// an ellipsis is followed by another ellipsis or an auto-wrapping leg.
+	seenEllipsis := false
+	for _, leg := range compiled.legs {
+		if leg.kind == legEllipsis {
+			if seenEllipsis {
+				compiled.canMatchDuplicates = true
+				break
+			}
+			seenEllipsis = true
+		} else if seenEllipsis && leg.isAutowrap() {
+			compiled.canMatchDuplicates = true
+			break
+		}
 	}
 
 	return compiled, nil
