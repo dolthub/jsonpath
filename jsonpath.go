@@ -280,6 +280,10 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 	case legArrayWildcard:
 		// Per MySQL spec (WL#9831), [*] does NOT auto-wrap non-arrays.
 		if s, ok := cur.([]interface{}); ok {
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+				st.results = append(st.results, s...)
+				return
+			}
 			for i, elem := range s {
 				mark := st.pushArrayLoc(i)
 				st.eval(elem, nextIdx)
@@ -289,6 +293,15 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 		}
 		if rv, ok := reflectSliceOrArray(cur); ok {
 			n := rv.Len()
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+				if n > 0 {
+					st.results = slices.Grow(st.results, n)
+					for i := 0; i < n; i++ {
+						st.results = append(st.results, rv.Index(i).Interface())
+					}
+				}
+				return
+			}
 			for i := 0; i < n; i++ {
 				mark := st.pushArrayLoc(i)
 				st.eval(rv.Index(i).Interface(), nextIdx)
@@ -302,6 +315,10 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			if !ok {
 				return
 			}
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+				st.results = append(st.results, s[start:end+1]...)
+				return
+			}
 			for i := start; i <= end; i++ {
 				mark := st.pushArrayLoc(i)
 				st.eval(s[i], nextIdx)
@@ -312,6 +329,13 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 		if rv, ok := reflectSliceOrArray(cur); ok {
 			start, end, ok := resolveArrayRange(rv.Len(), leg.start, leg.end)
 			if !ok {
+				return
+			}
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+				st.results = slices.Grow(st.results, end-start+1)
+				for i := start; i <= end; i++ {
+					st.results = append(st.results, rv.Index(i).Interface())
+				}
 				return
 			}
 			for i := start; i <= end; i++ {

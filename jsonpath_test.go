@@ -900,6 +900,39 @@ func TestMultiEllipsisNoBacktrackingBlowup(t *testing.T) {
 	assert.Equal(t, 1, matches[len(matches)-1])
 }
 
+func TestTerminalArrayWildcardAndRangeFastPath(t *testing.T) {
+	// Mutating the returned slice from terminal [*] or [start to end] must not mutate the input.
+	src := []interface{}{1, 2, 3, 4}
+	res, err := JsonPathLookup(src, "$[*]")
+	require.NoError(t, err)
+	got := res.([]interface{})
+	assert.Equal(t, []interface{}{1, 2, 3, 4}, got)
+	got[0] = 99
+	assert.Equal(t, 1, src[0])
+
+	res, err = JsonPathLookup(src, "$[1 to 2]")
+	require.NoError(t, err)
+	got = res.([]interface{})
+	assert.Equal(t, []interface{}{2, 3}, got)
+	got[0] = 88
+	assert.Equal(t, 2, src[1])
+
+	// Typed Go slice terminal wildcard and range.
+	typed := []int{10, 20, 30, 40}
+	res, err = JsonPathLookup(typed, "$[*]")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{10, 20, 30, 40}, res)
+
+	res, err = JsonPathLookup(typed, "$[1 to 3]")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{20, 30, 40}, res)
+
+	// Empty typed slice returns ErrKeyError.
+	res, err = JsonPathLookup([]int{}, "$[*]")
+	assert.Nil(t, res)
+	assert.True(t, ErrKeyError.Is(err))
+}
+
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 	c, err := Compile("$.store.book[0].price")
 	if err != nil {
@@ -951,5 +984,38 @@ func BenchmarkEllipsisNoDuplicatesLongKey(b *testing.B) {
 		if len(res.([]interface{})) != 1024 {
 			b.Fatalf("expected 1024 results, got %d", len(res.([]interface{})))
 		}
+	}
+}
+
+func BenchmarkLargeArrayLookups(b *testing.B) {
+	arr := make([]interface{}, 4096)
+	for i := range arr {
+		arr[i] = map[string]interface{}{"x": i}
+	}
+	root := map[string]interface{}{"r": arr}
+
+	cases := []struct {
+		name string
+		doc  interface{}
+		path string
+	}{
+		{"scalar_index", root, "$.r[5].x"},
+		{"root_wildcard", arr, "$[*]"},
+		{"nested_wildcard", root, "$.r[*]"},
+		{"root_range", arr, "$[0 to 4095]"},
+		{"nested_range", root, "$.r[100 to 3999]"},
+		{"wildcard_projection", arr, "$[*].x"},
+	}
+
+	for _, tc := range cases {
+		c := MustCompile(tc.path)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := c.Lookup(tc.doc); err != nil {
+					b.Fatalf("unexpected error: %v", err)
+				}
+			}
+		})
 	}
 }
