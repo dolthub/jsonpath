@@ -639,6 +639,10 @@ func get_scan(obj interface{}) (interface{}, error) {
 			if err != nil {
 				return nil, err
 			}
+			if newObj == nil {
+				// null has no members
+				continue
+			}
 			res = append(res, newObj.([]interface{})...)
 		}
 		return res, nil
