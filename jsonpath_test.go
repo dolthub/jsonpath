@@ -1397,3 +1397,35 @@ func TestWildcardPropertyMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestScanArrayWithNull(t *testing.T) {
+	tests := []struct {
+		name     string
+		document string
+		path     string
+		expected string
+	}{
+		{"null after object", `[{"a":1}, null]`, `$[*].*`, `[1]`},
+		{"null before object", `[null, {"a":1,"b":2}]`, `$[*].*`, `[1,2]`},
+		{"null between objects", `[{"a":1}, null, {"b":2}]`, `$[*].*`, `[1,2]`},
+		{"null member is kept", `[{"a":null}, null]`, `$[*].*`, `[null]`},
+		{"nested array", `{"x":[{"a":1}, null]}`, `$.x[*].*`, `[1]`},
+		{"only nulls", `[null, null]`, `$[*].*`, `null`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var document interface{}
+			if err := json.Unmarshal([]byte(tt.document), &document); err != nil {
+				t.Fatal(err)
+			}
+			result, err := JsonPathLookup(document, tt.path)
+			if !assert.NoError(t, err) {
+				return
+			}
+			encoded, err := json.Marshal(result)
+			if assert.NoError(t, err) {
+				assert.JSONEq(t, tt.expected, string(encoded))
+			}
+		})
+	}
+}
