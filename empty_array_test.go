@@ -56,10 +56,16 @@ func TestEmptyArrayWildcardDoesNotHideInvalidPaths(t *testing.T) {
 		assert.Error(t, err)
 		assert.False(t, ErrKeyError.Is(err))
 	}
-	// Explicit ranges retain their bounds errors, even when both ends are omitted.
+	// Colon-delimited slices are not valid MySQL JSON path syntax.
 	for _, path := range []string{"$[:]", "$[0:1]", "$[:1]", "$[1:]"} {
 		_, err := JsonPathLookup([]interface{}{}, path)
 		assert.Error(t, err)
 		assert.False(t, ErrKeyError.Is(err))
+	}
+	// Valid MySQL array ranges over an empty array match no values.
+	for _, path := range []string{"$[0 to 1]", "$[0 to last]", "$[last to last]"} {
+		value, err := JsonPathLookup([]interface{}{}, path)
+		assert.Nil(t, value)
+		assert.True(t, ErrKeyError.Is(err), "expected no match for %s, got %v", path, err)
 	}
 }
