@@ -353,6 +353,9 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 
 	case legEllipsis:
 		if st.hasMultiEllipsis && legIdx > st.firstEllipsisIdx {
+			// Each leg has its own cache of visited locations.
+			// This ensures that we only walk each combination of (legIdx, locBuf) once,
+			// which prevents exponential time-complexity for paths with multiple '**'
 			if st.visited == nil {
 				st.visited = make([]map[string]struct{}, len(st.legs))
 			}
