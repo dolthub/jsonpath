@@ -1081,3 +1081,114 @@ func BenchmarkLargeArrayLookups(b *testing.B) {
 		})
 	}
 }
+
+func TestCanMatchMany(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"$", false},
+		{"$.a.b", false},
+		{"$.a[0]", false},
+		{"$.a[last-1]", false},
+		{"$.*", true},
+		{"$[*]", true},
+		{"$.a[0 to 0]", true},
+		{"$**.a", true},
+	}
+	for _, tc := range tests {
+		c := MustCompile(tc.path)
+		assert.Equal(t, tc.want, c.CanMatchMany(), tc.path)
+	}
+}
+
+func TestLookupNoAutowrap(t *testing.T) {
+	var objDoc interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{"a": {"x": 1}, "arr": [10, 20]}`), &objDoc))
+
+	// Array indices on non-arrays do not auto-wrap.
+	for _, p := range []string{"$[0]", "$[last]", "$.a[0]", "$.a[last]", "$[0 to 0]", "$.a[0 to 1]"} {
+		_, err := MustCompile(p).LookupNoAutowrap(objDoc)
+		require.True(t, ErrKeyError.Is(err), "expected ErrKeyError for %s, got %v", p, err)
+	}
+
+	// Real arrays still match normally.
+	got, err := MustCompile("$.arr[0]").LookupNoAutowrap(objDoc)
+	require.NoError(t, err)
+	assert.Equal(t, 10.0, got)
+
+	got, err = MustCompile("$.arr[last]").LookupNoAutowrap(objDoc)
+	require.NoError(t, err)
+	assert.Equal(t, 20.0, got)
+
+	got, err = MustCompile("$.arr[0 to 1]").LookupNoAutowrap(objDoc)
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{10.0, 20.0}, got)
+}
+
+func TestLookupWithPaths(t *testing.T) {
+	var doc interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"a": {"x": "foo", "a b": "space", "": "empty", "k\"q": "quote"},
+		"b": [{"x": "bar"}, "baz"]
+	}`), &doc))
+
+	tests := []struct {
+		name string
+		path string
+		want []Match
+	}{
+		{
+			name: "root",
+			path: "$",
+			want: []Match{{Path: "$", Value: doc}},
+		},
+		{
+			name: "ellipsis concrete paths",
+			path: "$**.x",
+			want: []Match{
+				{Path: "$.a.x", Value: "foo"},
+				{Path: "$.b[0].x", Value: "bar"},
+			},
+		},
+		{
+			name: "array wildcard concrete paths",
+			path: "$.b[*]",
+			want: []Match{
+				{Path: "$.b[0]", Value: map[string]interface{}{"x": "bar"}},
+				{Path: "$.b[1]", Value: "baz"},
+			},
+		},
+		{
+			name: "quoted and escaped keys",
+			path: "$.a.*",
+			want: []Match{
+				{Path: `$.a.""`, Value: "empty"},
+				{Path: `$.a.x`, Value: "foo"},
+				{Path: `$.a."a b"`, Value: "space"},
+				{Path: `$.a."k\"q"`, Value: "quote"},
+			},
+		},
+		{
+			name: "last index resolves concrete index",
+			path: "$.b[last]",
+			want: []Match{{Path: "$.b[1]", Value: "baz"}},
+		},
+		{
+			name: "autowrap preserves real location path",
+			path: "$.a.x[0]",
+			want: []Match{{Path: "$.a.x", Value: "foo"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MustCompile(tc.path).LookupWithPaths(doc)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err := MustCompile("$.missing").LookupWithPaths(doc)
+	require.True(t, ErrKeyError.Is(err))
+}
