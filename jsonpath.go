@@ -12,6 +12,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -113,6 +114,18 @@ func (c *Compiled) String() string {
 	return fmt.Sprintf("Compiled lookup: %s", c.path)
 }
 
+// Match pairs a concrete MySQL JSON path with the value matched at that location.
+type Match struct {
+	Path  string
+	Value interface{}
+}
+
+// CanMatchMany reports whether the compiled path contains a wildcard, array
+// range, or ellipsis and can therefore match multiple document locations.
+func (c *Compiled) CanMatchMany() bool {
+	return c.canMatchMany
+}
+
 // Lookup evaluates the compiled MySQL JSON path against obj.
 //
 // If the path matches no values in obj, Lookup returns nil and an ErrKeyError.
@@ -122,12 +135,41 @@ func (c *Compiled) String() string {
 // Lookup returns all matched values in a []interface{}.
 func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
 	if !c.canMatchMany {
-		return c.lookupSingle(obj)
+		return c.lookupSingle(obj, true)
 	}
-	return c.lookupMulti(obj)
+	return c.lookupMulti(obj, true)
 }
 
-func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
+// LookupNoAutowrap evaluates the compiled MySQL JSON path against obj without
+// auto-wrapping non-array values as single-element arrays for array index or
+// range legs (matching MySQL's JSON_KEYS behavior).
+func (c *Compiled) LookupNoAutowrap(obj interface{}) (interface{}, error) {
+	if !c.canMatchMany {
+		return c.lookupSingle(obj, false)
+	}
+	return c.lookupMulti(obj, false)
+}
+
+// LookupWithPaths evaluates the compiled MySQL JSON path against obj and
+// returns each matched value together with its concrete MySQL JSON path.
+// If the path matches no values in obj, it returns nil and an ErrKeyError.
+func (c *Compiled) LookupWithPaths(obj interface{}) ([]Match, error) {
+	st := evalState{
+		legs:               c.legs,
+		canMatchDuplicates: c.canMatchDuplicates,
+		hasMultiEllipsis:   c.hasMultiEllipsis,
+		firstEllipsisIdx:   c.firstEllipsisIdx,
+		trackLoc:           true,
+		recordPaths:        true,
+	}
+	st.eval(obj, 0)
+	if len(st.matches) == 0 {
+		return nil, ErrKeyError.New(c.path)
+	}
+	return st.matches, nil
+}
+
+func (c *Compiled) lookupSingle(obj interface{}, autowrap bool) (interface{}, error) {
 	cur := obj
 	for _, leg := range c.legs {
 		switch leg.kind {
@@ -138,7 +180,7 @@ func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
 			}
 			cur = val
 		case legArrayIndex:
-			val, ok := lookupArrayIndex(cur, leg.start)
+			val, ok := lookupArrayIndex(cur, leg.start, autowrap)
 			if !ok {
 				return nil, ErrKeyError.New(c.path)
 			}
@@ -151,26 +193,32 @@ func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
 }
 
 // evalState holds the current state machine while a lookup is running.
-// locBuf is only used when canMatchDuplicates is true, and holds a compact representation
-// of the current location in the document, used in seen (for final deduplication) and
-// visited (for memoizing intermediate multi-ellipsis states).
+// locBuf is used when trackLoc is true, and holds a compact representation of
+// the current location in the document, used in seen (for final deduplication),
+// visited (for memoizing intermediate multi-ellipsis states), and path formatting.
 type evalState struct {
 	legs               []pathLeg
 	canMatchDuplicates bool
 	hasMultiEllipsis   bool
 	firstEllipsisIdx   int
+	noAutowrap         bool
+	trackLoc           bool
+	recordPaths        bool
 	results            []interface{}
+	matches            []Match
 	seen               map[string]struct{}
 	visited            []map[string]struct{}
 	locBuf             []byte
 }
 
-func (c *Compiled) lookupMulti(obj interface{}) (interface{}, error) {
+func (c *Compiled) lookupMulti(obj interface{}, autowrap bool) (interface{}, error) {
 	st := evalState{
 		legs:               c.legs,
 		canMatchDuplicates: c.canMatchDuplicates,
 		hasMultiEllipsis:   c.hasMultiEllipsis,
 		firstEllipsisIdx:   c.firstEllipsisIdx,
+		noAutowrap:         !autowrap,
+		trackLoc:           c.canMatchDuplicates,
 	}
 	st.eval(obj, 0)
 	if len(st.results) == 0 {
@@ -189,7 +237,7 @@ const (
 // pushMemberLoc appends a member key to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushMemberLoc(key string) int {
 	mark := len(st.locBuf)
-	if st.canMatchDuplicates {
+	if st.trackLoc {
 		st.locBuf = append(st.locBuf, locTagMember)
 		st.locBuf = append(st.locBuf, key...)
 	}
@@ -199,7 +247,7 @@ func (st *evalState) pushMemberLoc(key string) int {
 // pushArrayLoc appends an array index to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushArrayLoc(idx int) int {
 	mark := len(st.locBuf)
-	if st.canMatchDuplicates {
+	if st.trackLoc {
 		st.locBuf = append(st.locBuf, locTagArray)
 		st.locBuf = binary.AppendUvarint(st.locBuf, uint64(idx))
 	}
@@ -208,7 +256,7 @@ func (st *evalState) pushArrayLoc(idx int) int {
 
 // popLoc undoes a push by truncating locBuf to a previous offset.
 func (st *evalState) popLoc(mark int) {
-	if st.canMatchDuplicates {
+	if st.trackLoc {
 		st.locBuf = st.locBuf[:mark]
 	}
 }
@@ -223,7 +271,73 @@ func (st *evalState) recordMatch(val interface{}) {
 		}
 		st.seen[string(st.locBuf)] = struct{}{}
 	}
+	if st.recordPaths {
+		st.matches = append(st.matches, Match{
+			Path:  formatLocPath(st.locBuf),
+			Value: val,
+		})
+		return
+	}
 	st.results = append(st.results, val)
+}
+
+func formatLocPath(locBuf []byte) string {
+	var sb strings.Builder
+	sb.WriteByte('$')
+	for i := 0; i < len(locBuf); {
+		switch locBuf[i] {
+		case locTagMember:
+			i++
+			start := i
+			for i < len(locBuf) && locBuf[i] != locTagMember && locBuf[i] != locTagArray {
+				i++
+			}
+			key := string(locBuf[start:i])
+			sb.WriteByte('.')
+			if isECMAScriptIdentifier(key) {
+				sb.WriteString(key)
+			} else {
+				writeQuotedJSONKey(&sb, key)
+			}
+		case locTagArray:
+			i++
+			idx, n := binary.Uvarint(locBuf[i:])
+			i += n
+			sb.WriteByte('[')
+			sb.WriteString(strconv.FormatUint(idx, 10))
+			sb.WriteByte(']')
+		}
+	}
+	return sb.String()
+}
+
+func writeQuotedJSONKey(sb *strings.Builder, key string) {
+	sb.WriteByte('"')
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch c {
+		case '"', '\\':
+			sb.WriteByte('\\')
+			sb.WriteByte(c)
+		case '\b':
+			sb.WriteString(`\b`)
+		case '\f':
+			sb.WriteString(`\f`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		default:
+			if c < 0x20 {
+				fmt.Fprintf(sb, `\u%04x`, c)
+			} else {
+				sb.WriteByte(c)
+			}
+		}
+	}
+	sb.WriteByte('"')
 }
 
 func (st *evalState) eval(cur interface{}, legIdx int) {
@@ -274,14 +388,14 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			return
 		}
 		// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur itself.
-		if leg.start.offset == 0 {
+		if !st.noAutowrap && leg.start.offset == 0 {
 			st.eval(cur, nextIdx)
 		}
 
 	case legArrayWildcard:
 		// Per MySQL spec (WL#9831), [*] does NOT auto-wrap non-arrays.
 		if s, ok := cur.([]interface{}); ok {
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.trackLoc {
 				st.results = append(st.results, s...)
 				return
 			}
@@ -294,7 +408,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 		}
 		if rv, ok := reflectSliceOrArray(cur); ok {
 			n := rv.Len()
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.trackLoc {
 				if n > 0 {
 					st.results = slices.Grow(st.results, n)
 					for i := 0; i < n; i++ {
@@ -316,7 +430,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			if !ok {
 				return
 			}
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.trackLoc {
 				st.results = append(st.results, s[start:end+1]...)
 				return
 			}
@@ -332,7 +446,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			if !ok {
 				return
 			}
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.trackLoc {
 				st.results = slices.Grow(st.results, end-start+1)
 				for i := start; i <= end; i++ {
 					st.results = append(st.results, rv.Index(i).Interface())
@@ -347,8 +461,10 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			return
 		}
 		// Non-array auto-wraps as a single-element array (length 1).
-		if _, _, ok := resolveArrayRange(1, leg.start, leg.end); ok {
-			st.eval(cur, nextIdx)
+		if !st.noAutowrap {
+			if _, _, ok := resolveArrayRange(1, leg.start, leg.end); ok {
+				st.eval(cur, nextIdx)
+			}
 		}
 
 	case legEllipsis:
@@ -452,7 +568,7 @@ func lookupMember(cur interface{}, key string) (interface{}, bool) {
 	return nil, false
 }
 
-func lookupArrayIndex(cur interface{}, idx arrayIndex) (interface{}, bool) {
+func lookupArrayIndex(cur interface{}, idx arrayIndex, autowrap bool) (interface{}, bool) {
 	if s, ok := cur.([]interface{}); ok {
 		pos, ok := resolveArrayIndex(len(s), idx)
 		if !ok {
@@ -468,7 +584,7 @@ func lookupArrayIndex(cur interface{}, idx arrayIndex) (interface{}, bool) {
 		return rv.Index(pos).Interface(), true
 	}
 	// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur.
-	if idx.offset == 0 {
+	if autowrap && idx.offset == 0 {
 		return cur, true
 	}
 	return nil, false
